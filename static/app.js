@@ -478,6 +478,7 @@ const state = {
   brandLimits: {},   
   edition: {},       
   update: null,      
+  stats: {},         
   hasAdmin: true,    
 };
 let allSkusCache = null;
@@ -617,11 +618,28 @@ const PAGES = [
   { g: '专项台账', items: [['instruments', '📏', '计量器具'], ['medicines', '💊', '药品管理'], ['damages', '🔧', '坏件管理'], ['office', '🖨️', '办公物资']] },
   { g: 'SN 追踪', items: [['sn', '🔢', 'SN 管理']] },
 ];
+
+
+const LEDGER_PAGES = ['instruments', 'medicines', 'damages', 'office'];
+const LEDGER_LABELS = { instruments: '计量器具', medicines: '药品管理', damages: '坏件管理', office: '办公物资' };
+function pageEnabled(k) {
+  if (!LEDGER_PAGES.includes(k)) return true;
+  const v = (state.settings || {})['show_' + k];
+  return String(v === undefined ? '1' : v) !== '0';
+}
+function anyLedgerEnabled() { return LEDGER_PAGES.some(pageEnabled); }
+
+function skuAllocOn() {
+  const v = (state.settings || {}).show_sku_alloc;
+  return String(v === undefined ? '0' : v) === '1';
+}
+function pageHidden(k) {
+  return ED().hidden_pages.includes(k) || (LEDGER_PAGES.includes(k) && !pageEnabled(k));
+}
 function navGroups() {
   const gs = PAGES.map(g => ({ ...g }));
-  const hidden = ED().hidden_pages;
   
-  gs.forEach(gr => { gr.items = gr.items.filter(([k]) => !(k === 'flows' && !state.devFlow) && !hidden.includes(k)); });
+  gs.forEach(gr => { gr.items = gr.items.filter(([k]) => !(k === 'flows' && !state.devFlow) && !pageHidden(k)); });
   if (((state.interlink || {}).count) > 0) gs.splice(1, 0, { g: '多仓互联', items: [['interlink', '🌐', '互联仓库']] });
   return gs.filter(g => g.items.length);
 }
@@ -745,7 +763,7 @@ function viewCacheKey(view, param) {
 async function show(view, param, opts) {
   const a = state.auth;
   if (a && a.mode === 'login' && !a.current) { showLogin(); return; } 
-  if (ED().hidden_pages.includes(view)) { view = 'dashboard'; param = null; } 
+  if (pageHidden(view)) { view = 'dashboard'; param = null; } 
   state.nav = view;
   $$('.nav-btn[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   $('#page-title').textContent = TITLES[view] || '';
@@ -856,6 +874,24 @@ async function renderDashboard(v) {
   const data = await api('/api/dashboard');
   const recent = data.recent || [];
   const loansBox = (data.loans_active || []).slice().sort(loanDueSort); 
+  
+  const instCard = pageEnabled('instruments') ? `
+    <div class="card"><div class="card-head"><h3>📏 计量器具 · 临期 / 过期</h3></div>
+      <div class="card-body">
+        ${(data.inst_exp || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">${esc(x.serial_no || '')} · ${esc(x.location || '')}</div></div><span class="badge orange">${x.days_left}天</span></div>`).join('')
+          + (data.inst_over || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">${esc(x.serial_no || '')} · 已于 ${esc(x.expire)} 过期</div></div><span class="badge red">已过期</span></div>`).join('')}
+        ${(data.inst_exp || []).length + (data.inst_over || []).length ? '' : '<div class="empty"><div class="big">✅</div>90天内无到期计量器具</div>'}
+      </div>
+    </div>` : '';
+  const medCard = pageEnabled('medicines') ? `
+    <div class="card"><div class="card-head"><h3>💊 药品 · 临期 / 过期</h3></div>
+      <div class="card-body">
+        ${(data.med_exp || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">${esc(x.source || '')} ${esc(x.code || '')}</div></div><span class="badge orange">${x.days_left}天</span></div>`).join('')
+          + (data.med_over || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">已于 ${esc(x.expire)} 过期</div></div><span class="badge red">已过期</span></div>`).join('')}
+        ${(data.med_exp || []).length + (data.med_over || []).length ? '' : '<div class="empty"><div class="big">✅</div>90天内无到期药品</div>'}
+      </div>
+    </div>` : '';
+  const ledgerCards = instCard + medCard;
   v.innerHTML = `
   <div class="grid stat">
     <div class="stat-card"><div class="k">物资数（启用）</div><div class="v">${data.sku_count}</div></div>
@@ -914,20 +950,7 @@ async function renderDashboard(v) {
     </div>
   </div>
   <div class="grid dash3" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr));margin-top:14px">
-    <div class="card"><div class="card-head"><h3>📏 计量器具 · 临期 / 过期</h3></div>
-      <div class="card-body">
-        ${(data.inst_exp || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">${esc(x.serial_no || '')} · ${esc(x.location || '')}</div></div><span class="badge orange">${x.days_left}天</span></div>`).join('')
-          + (data.inst_over || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">${esc(x.serial_no || '')} · 已于 ${esc(x.expire)} 过期</div></div><span class="badge red">已过期</span></div>`).join('')}
-        ${(data.inst_exp || []).length + (data.inst_over || []).length ? '' : '<div class="empty"><div class="big">✅</div>90天内无到期计量器具</div>'}
-      </div>
-    </div>
-    <div class="card"><div class="card-head"><h3>💊 药品 · 临期 / 过期</h3></div>
-      <div class="card-body">
-        ${(data.med_exp || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">${esc(x.source || '')} ${esc(x.code || '')}</div></div><span class="badge orange">${x.days_left}天</span></div>`).join('')
-          + (data.med_over || []).map(x => `<div class="row-flex" style="padding:5px 0;border-bottom:1px dashed #eef1f6"><div class="grow"><b>${esc(x.name)}</b><div class="muted" style="font-size:12px">已于 ${esc(x.expire)} 过期</div></div><span class="badge red">已过期</span></div>`).join('')}
-        ${(data.med_exp || []).length + (data.med_over || []).length ? '' : '<div class="empty"><div class="big">✅</div>90天内无到期药品</div>'}
-      </div>
-    </div>
+    ${ledgerCards}
     <div class="card"><div class="card-head"><h3>🔖 物资借用 · 在借</h3><button class="btn ghost sm" onclick="show('loans')">全部 ›</button></div>
       <div class="card-body" style="padding:6px">
         ${loansBox.length ? loansBox.map(x => { const aCls = x.alarm === 'over' ? 'al-over' : x.alarm === 'soon3' ? 'al-soon3' : x.alarm === 'soon7' ? 'al-soon7' : '';
@@ -1008,6 +1031,151 @@ async function ensureUnitOptions(force) {
   if (!dl) { dl = document.createElement('datalist'); dl.id = 'unit-list'; document.body.appendChild(dl); }
   dl.innerHTML = (unitCache || []).map(u => `<option value="${esc(u)}"></option>`).join('');
   return unitCache;
+}
+
+
+
+
+
+
+
+const UNIT_CATALOG = [
+  
+  { cn: '个', abbr: 'pcs', py: 'g' },
+  { cn: '只', abbr: 'pc', py: 'z' },
+  { cn: '件', abbr: 'pcs', py: 'j' },
+  { cn: '台', abbr: 'unit', py: 't' },
+  { cn: '套', abbr: 'set', py: 't' },
+  { cn: '组', abbr: 'set', py: 'z' },
+  { cn: '对', abbr: 'pair', py: 'd' },
+  { cn: '双', abbr: 'pair', py: 's' },
+  { cn: '副', abbr: 'pair', py: 'f' },
+  { cn: '根', abbr: 'pc', py: 'g' },
+  { cn: '条', abbr: 'pc', py: 't' },
+  { cn: '支', abbr: 'pc', py: 'z' },
+  { cn: '张', abbr: 'sheet', py: 'z' },
+  { cn: '片', abbr: 'tab', py: 'p' },
+  { cn: '粒', abbr: 'cap', py: 'l' },
+  { cn: '块', abbr: 'pc', py: 'k' },
+  { cn: '卷', abbr: 'roll', py: 'j' },
+  { cn: '盒', abbr: 'box', py: 'h' },
+  { cn: '箱', abbr: 'ctn', py: 'x' },
+  { cn: '包', abbr: 'pkt', py: 'b' },
+  { cn: '袋', abbr: 'bag', py: 'd' },
+  { cn: '瓶', abbr: 'btl', py: 'p' },
+  { cn: '桶', abbr: 'drum', py: 't' },
+  { cn: '罐', abbr: 'can', py: 'g' },
+  { cn: '听', abbr: 'can', py: 't' },
+  { cn: '本', abbr: 'book', py: 'b' },
+  { cn: '份', abbr: 'copy', py: 'f' },
+  { cn: '批', abbr: 'lot', py: 'p' },
+  { cn: '盘', abbr: 'tray', py: 'p' },
+  
+  { cn: '米', abbr: 'm', py: 'm' },
+  { cn: '厘米', abbr: 'cm', py: 'lm' },
+  { cn: '毫米', abbr: 'mm', py: 'hm' },
+  { cn: '千米', abbr: 'km', py: 'qm' },
+  { cn: '公里', abbr: 'km', py: 'gl' },
+  
+  { cn: '克', abbr: 'g', py: 'k' },
+  { cn: '千克', abbr: 'kg', py: 'qk' },
+  { cn: '公斤', abbr: 'kg', py: 'gj' },
+  { cn: '毫克', abbr: 'mg', py: 'hk' },
+  { cn: '吨', abbr: 't', py: 'd' },
+  
+  { cn: '升', abbr: 'L', py: 's' },
+  { cn: '毫升', abbr: 'mL', py: 'hs' },
+  { cn: '立方米', abbr: 'm³', py: 'lfm' },
+  { cn: '平方米', abbr: 'm²', py: 'pfm' },
+  
+  { cn: '度', abbr: '°', py: 'd' },
+  { cn: '千瓦时', abbr: 'kWh', py: 'qws' },
+];
+function unitMatchRank(e, q) {
+  if (!q) return 9;
+  const ql = q.toLowerCase();
+  const ab = String(e.abbr || '').toLowerCase();
+  if (ab && ab === ql) return 0;                 
+  if (String(e.cn || '') === q) return 1;        
+  if (String(e.py || '').toLowerCase() === ql) return 2;  
+  if (ab && ab.startsWith(ql)) return 3;         
+  if (String(e.cn || '').includes(q)) return 4;  
+  if (String(e.py || '').toLowerCase().startsWith(ql)) return 5; 
+  return 99;
+}
+function unitSuggest(q, extra) {
+  const Q = String(q == null ? '' : q).trim();
+  const seen = new Set();
+  const out = [];
+  const push = e => {
+    const key = String(e.cn || '');
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    const rank = unitMatchRank(e, Q);
+    if (rank < 99) out.push({ ...e, rank, order: out.length });
+  };
+  UNIT_CATALOG.forEach(push);
+  (extra || []).forEach(u => {
+    const cn = String(u == null ? '' : u).trim();
+    if (cn && !UNIT_CATALOG.some(x => x.cn === cn)) push({ cn, abbr: '', py: '' });
+  });
+  return out.sort((a, b) => a.rank - b.rank || a.order - b.order);
+}
+function bindUnitCombo(input, opts) {
+  if (!input || input.dataset.unitCombo === '1') return;
+  input.dataset.unitCombo = '1';
+  input.setAttribute('autocomplete', 'off');
+  const wrap = document.createElement('div');
+  wrap.className = 'unit-sbox';
+  input.parentNode.insertBefore(wrap, input);
+  wrap.appendChild(input);
+  const sug = document.createElement('div');
+  sug.className = 'sku-sug unit-sug';
+  sug.hidden = true;
+  wrap.appendChild(sug);
+  let rows = [], active = -1;
+  const extra = () => (opts && opts.extra) ? opts.extra : (state.skus || []).map(s => s.unit);
+  const hide = () => { sug.hidden = true; sug.innerHTML = ''; rows = []; active = -1; };
+  const paintActive = () => Array.from(sug.querySelectorAll('.unit-sug-item')).forEach((el, i) => el.classList.toggle('on', i === active));
+  const pick = e => {
+    if (!e) return;
+    const latin = /[a-z]/i.test(String(input.value || '').trim());
+    input.value = (latin && e.abbr) ? e.abbr : e.cn;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    hide();
+  };
+  const draw = () => {
+    rows = unitSuggest(input.value, extra()).slice(0, 8);
+    active = -1;
+    if (!rows.length) { hide(); return; }
+    sug.innerHTML = rows.map((e, i) => {
+      const main = e.abbr || e.cn;
+      const sub = [];
+      if (e.abbr && e.cn) sub.push(e.cn);
+      if (e.py) sub.push('拼音 ' + e.py);
+      return `<div class="sku-sug-item unit-sug-item" data-i="${i}"><b class="mono">${esc(main)}</b>${sub.length ? ' <span class="muted">' + esc(sub.join(' · ')) + '</span>' : ''}</div>`;
+    }).join('') + '<div class="unit-sug-tip">拼音首字母 / 英文简写均可；有英文简写的优先填入英文</div>';
+    sug.hidden = false;
+  };
+  sug.addEventListener('pointerdown', e => { if (e.target.closest('.unit-sug-item')) e.preventDefault(); });
+  sug.addEventListener('click', e => { const it = e.target.closest('.unit-sug-item'); if (it) pick(rows[Number(it.dataset.i)]); });
+  input.addEventListener('input', draw);
+  input.addEventListener('focus', draw);
+  input.addEventListener('blur', () => setTimeout(hide, 160));
+  input.addEventListener('keydown', e => {
+    if (sug.hidden || !rows.length) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      active = (active + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+      paintActive();
+      const el = sug.querySelectorAll('.unit-sug-item')[active];
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      pick(rows[active >= 0 ? active : 0]);
+    } else if (e.key === 'Escape') hide();
+  });
 }
 async function renderCategories(v) {
   let mode = 'material';
@@ -1331,7 +1499,7 @@ async function renderSkus(v, param) {
     <thead id="sku-head"></thead>
     <tbody id="sku-tbody"></tbody>
   </table></div></div>`;
-  $('#sku-head', v).innerHTML = `<tr>${batchHead(BK)}<th>物资编码</th><th>物资名称</th><th>物资型号</th><th>物资类别</th><th class="num">数量</th><th>单位</th><th>存放位置</th><th>SN 管理</th><th>状态</th><th style="width:300px">操作</th></tr>`;
+  $('#sku-head', v).innerHTML = `<tr>${batchHead(BK)}<th>物资编码</th><th>物资名称</th><th>物资型号</th><th>物资类别</th><th class="num">数量</th><th>单位</th>${skuAllocOn() ? '<th>分配单号</th>' : ''}<th>存放位置</th><th>SN 管理</th><th>状态</th><th style="width:300px">操作</th></tr>`;
   const rowsOf = () => base.filter(s =>
     (!fil.q.trim() || [s.sku_code, s.name, s.spec].some(x => String(x || '').toLowerCase().includes(fil.q.trim().toLowerCase()))) &&
     (!fil.cat || s.category_name === fil.cat) && (!fil.loc || s.location === fil.loc) && (!fil.unit || s.unit === fil.unit));
@@ -1341,7 +1509,7 @@ async function renderSkus(v, param) {
     const stockMap = new Map((await getSkus()).map(s => [s.id, s]));
     const list = rowsOf();
     $('#sku-fcnt').textContent = `共 ${list.length} / ${rows.length} 条`;
-    const emptyRow = `<tr><td colspan="11"><div class="empty"><div class="big">📦</div>没有符合条件的物资，可调整上方筛选或新建物资</div></td></tr>`;
+    const emptyRow = `<tr><td colspan="${skuAllocOn() ? 12 : 11}"><div class="empty"><div class="big">📦</div>没有符合条件的物资，可调整上方筛选或新建物资</div></td></tr>`;
     $('#sku-tbody').innerHTML = list.length ? list.map(s => {
       const st = stockMap.get(s.id);
       const qty = st ? (s.sn_managed ? (st.sn_in ?? st.qty) : st.qty) : '—';
@@ -1350,6 +1518,7 @@ async function renderSkus(v, param) {
         <td>${s.category_name ? `<span class="badge blue">${esc(s.category_name)}</span>` : '—'}</td>
         <td class="num">${qty}</td>
         <td>${esc(s.unit || '—')}</td>
+        ${skuAllocOn() ? `<td class="mono">${esc(s.alloc_no || '-')}</td>` : ''}
         <td>${esc(s.location || '—')}</td>
         <td>${s.sn_managed ? '<span class="badge cyan">SN</span>' : '<span class="badge gray">数量</span>'}</td>
         <td>${s.active ? '<span class="badge green">启用</span>' : '<span class="badge red">停用</span>'}</td>
@@ -1527,7 +1696,8 @@ function skuModal(id, after) {
         return opts.join('');
       })()}</select>
     <div class="hint" style="margin-top:-6px">仓库/分区名称允许重复，按唯一库位选择；改名会自动同步到已引用物资。</div></label>
-    <label class="field"><span class="lab">单位</span><input class="input" id="f-unit" value="${esc(sku ? sku.unit : '')}" placeholder="个/根/台"></label>
+    <label class="field"><span class="lab">单位</span><input class="input" id="f-unit" value="${esc(sku ? sku.unit : '')}" placeholder="个/根/台，可输 g / kg" title="输入拼音首字母（如 g）或英文简写（如 kg）带出候选；有英文简写的优先填入英文"><div class="hint" style="margin-top:-4px">支持拼音首字母（g → 个）或英文简写（kg → 千克）带出；有英文简写的优先填入英文。</div></label>
+    ${skuAllocOn() ? `<label class="field"><span class="lab">分配单号</span><input class="input mono" id="f-alloc" value="${esc(sku ? (sku.alloc_no || '-') : '-')}" placeholder="-"></label>` : ''}
     <label class="field"><span class="lab">备注</span><textarea rows="1" class="input auto" data-auto id="f-rmk" placeholder="可留空">${esc(sku ? sku.remark : '')}</textarea></label>
     <label class="field"><span class="lab">管理模式</span>
       <div class="seg" id="f-snseg">
@@ -1545,6 +1715,8 @@ function skuModal(id, after) {
     
     const grow = ta => { ta.style.height = 'auto'; ta.style.height = Math.max(26, ta.scrollHeight) + 'px'; };
     $$('[data-auto]', el).forEach(ta => { ta.addEventListener('input', () => grow(ta)); grow(ta); });
+    
+    bindUnitCombo($('#f-unit', el), { extra: (state.skus || []).map(s => s.unit) });
     
     const fScan = $('#f-code-scan', el);
     if (fScan) fScan.onclick = () => scanIntoField($('#f-scan', el), '#f-code', {
@@ -1593,6 +1765,7 @@ function skuModal(id, after) {
         location, location_id, remark: $('#f-rmk', el).value.trim(),
         category_id: Number($('#f-cat', el).value) || null, sn_managed: sn ? 1 : 0,
       };
+      if ($('#f-alloc', el)) body.alloc_no = $('#f-alloc', el).value.trim() || '-';
       try {
         const saved = await safeRun(() => api(sku ? `/api/skus/${sku.id}` : '/api/skus', { method: sku ? 'PUT' : 'POST', body: JSON.stringify(body) }));
         close(); state.skus = []; allSkusCache = null; refreshMeta();
@@ -1644,6 +1817,7 @@ async function skuDetailModal(id) {
       <dt>物资名称</dt><dd>${esc(s.name)}</dd>
       <dt>物资型号</dt><dd>${esc(s.spec || '—')}</dd>
       <dt>单位</dt><dd>${esc(s.unit || '—')}</dd>
+      ${skuAllocOn() ? `<dt>分配单号</dt><dd class="mono">${esc(s.alloc_no || '-')}</dd>` : ''}
       <dt>物资类别</dt><dd>${esc(s.category_name || '—')}</dd>
       <dt>库存</dt><dd>${stockText}</dd>
       <dt>备注</dt><dd>${esc(s.remark || '—')}</dd>
@@ -1940,7 +2114,9 @@ async function renderIo(v, param) {
   if (!state.skus.length) await getSkus();
   
   
-  const ledgerSkus = await api('/api/stock?ledger=1').catch(() => []);
+  const ledgerSkus = (pageEnabled('medicines') || pageEnabled('office'))
+    ? (await api('/api/stock?ledger=1').catch(() => [])).filter(s => s.kind === 'med' ? pageEnabled('medicines') : (s.kind === 'off' ? pageEnabled('office') : true))
+    : [];
   const skus = ledgerSkus.length ? [...state.skus, ...ledgerSkus] : state.skus;
   const locs = await api('/api/locations').catch(() => []);   
   const peers = await api('/api/peers').catch(() => []);      
@@ -3147,12 +3323,18 @@ async function countExportDialog(ids) {
 
 let countScope = { cats: null, med: false, inst: false, off: false };
 async function renderCount(v, param) {
+  
+  if (!pageEnabled('medicines')) countScope.med = false;
+  if (!pageEnabled('instruments')) countScope.inst = false;
+  if (!pageEnabled('office')) countScope.off = false;
   const skus = await getSkus(true);                                      
   const cats = await api('/api/categories').catch(() => []);
   const locs = await api('/api/locations').catch(() => []);
   
-  const ledgerSkus = await api('/api/stock?ledger=1').catch(() => []);
-  const insts = await api('/api/instruments').catch(() => []);
+  const ledgerSkus = (pageEnabled('medicines') || pageEnabled('office'))
+    ? (await api('/api/stock?ledger=1').catch(() => [])).filter(s => s.kind === 'med' ? pageEnabled('medicines') : (s.kind === 'off' ? pageEnabled('office') : true))
+    : [];
+  const insts = pageEnabled('instruments') ? await api('/api/instruments').catch(() => []) : [];
   const stockById = new Map([...skus, ...ledgerSkus].map(s => [s.id, s]));
   
   const scopeIds = () => {
@@ -3224,13 +3406,13 @@ async function renderCount(v, param) {
       <button class="btn sm ghost" id="ct-catnone" title="取消所有分类（只盘下方勾选的专项台账）">清空分类</button>
       <span class="tag muted" id="ct-catcnt"></span>
     </div>
-    <div class="row-flex" style="margin-top:6px;gap:14px;align-items:center;flex-wrap:wrap">
+    ${anyLedgerEnabled() ? `<div class="row-flex" style="margin-top:6px;gap:14px;align-items:center;flex-wrap:wrap">
       <span class="tag">一并入表（默认不导出、不入盘库表）</span>
-      <label class="check" title="勾选后：药品台账按结存生成盘点行"><input type="checkbox" id="ct-med"> 药品</label>
-      <label class="check" title="勾选后：计量器具按“每台一行”随表登记（仅导出留档，不影响库存）"><input type="checkbox" id="ct-inst"> 计量器具</label>
-      <label class="check" title="勾选后：办公物资台账按结存生成盘点行"><input type="checkbox" id="ct-off"> 办公物资</label>
+      ${pageEnabled('medicines') ? '<label class="check" title="勾选后：药品台账按结存生成盘点行"><input type="checkbox" id="ct-med"> 药品</label>' : ''}
+      ${pageEnabled('instruments') ? '<label class="check" title="勾选后：计量器具按“每台一行”随表登记（仅导出留档，不影响库存）"><input type="checkbox" id="ct-inst"> 计量器具</label>' : ''}
+      ${pageEnabled('office') ? '<label class="check" title="勾选后：办公物资台账按结存生成盘点行"><input type="checkbox" id="ct-off"> 办公物资</label>' : ''}
       <span class="tag muted">勾选后会计入「导出盘点表 / 提交盘点」，不勾则完全不出现</span>
-    </div>
+    </div>` : ''}
     <div class="row-flex" style="margin-top:6px;gap:14px;align-items:center;flex-wrap:wrap">
       <label class="check"><input type="checkbox" id="ct-only" checked> 仅显示有库存物资</label>
       <span class="tag">盘点明细支持逐行手工录入与修正：变化＝实物−上次、本次计算数量＝实物盘点数量（自动跟随）；导出用顶部日期，不另弹窗。</span>
@@ -3902,7 +4084,7 @@ const ABOUT_CFG = {
     started: '2026-09',
     
     tokensEstimate: '1,181,464,440 tokens',
-    milestone: 'V0.0.0 → V0.11.2',
+    milestone: 'V0.0.0 → V0.12.0',
   },
 };
 
@@ -4153,11 +4335,12 @@ function currentIsAdmin() {
 }
 async function renderSettings(v, param) {
   const s = state.settings;
-  const want = ['general', 'accounts', 'peers', 'loan', 'desktop', 'mail', 'logs', 'maintain', 'dev', 'about'].includes(param && param.tab) ? param.tab : 'general';
+  const want = ['general', 'features', 'accounts', 'peers', 'loan', 'desktop', 'mail', 'logs', 'maintain', 'dev', 'about'].includes(param && param.tab) ? param.tab : 'general';
   v.innerHTML = `
   <div class="toolbar" style="margin-bottom:14px">
     <div class="seg" id="st-tabs">
       <button data-t="general" class="${want === 'general' ? 'active' : ''}">常规</button>
+      <button data-t="features" class="${want === 'features' ? 'active' : ''}">功能设置</button>
       <button data-t="accounts" class="${want === 'accounts' ? 'active' : ''}">账号登录</button>
       <button data-t="peers" class="${want === 'peers' ? 'active' : ''}">互联服务</button>
       <button data-t="loan" class="${want === 'loan' ? 'active' : ''}">借用提醒</button>
@@ -4174,9 +4357,53 @@ async function renderSettings(v, param) {
   <div id="st-body"></div>`;
   const body = $('#st-body', v);
   const setTab = t => { $$('#st-tabs button', v).forEach(x => x.classList.toggle('active', x.dataset.t === t)); };
-  const tabs = { general: () => generalBody(body, s), accounts: () => accountsBody(body), peers: () => peersBody(body), loan: () => loanRemindBody(body), desktop: () => desktopBody(body), mail: () => mailBody(body), logs: () => logsBody(body), maintain: () => maintainBody(body), dev: () => devBody(body), about: () => aboutBody(body) };
+  const tabs = { general: () => generalBody(body, s), features: () => featuresBody(body), accounts: () => accountsBody(body), peers: () => peersBody(body), loan: () => loanRemindBody(body), desktop: () => desktopBody(body), mail: () => mailBody(body), logs: () => logsBody(body), maintain: () => maintainBody(body), dev: () => devBody(body), about: () => aboutBody(body) };
   $$('#st-tabs button', v).forEach(b => b.onclick = () => { setTab(b.dataset.t); tabs[b.dataset.t](); });
   tabs[want]();
+}
+
+function featuresBody(body) {
+  const paint = () => {
+    const s = state.settings || {};
+    
+    const on = k => String(s[k] === undefined ? (k === 'show_sku_alloc' ? '0' : '1') : s[k]) !== '0';
+    const labelOf = { show_sku_alloc: '分配单号', show_instruments: '计量器具', show_medicines: '药品管理', show_damages: '坏件管理', show_office: '办公物资' };
+    const row = (key, ico, name, desc, forced) => `<div class="row-flex" style="gap:12px;align-items:center;padding:12px 0;border-top:1px dashed var(--divider)">
+        <div style="font-size:20px;width:28px;text-align:center">${ico}</div>
+        <div class="grow"><b>${name}</b><div class="hint" style="margin-top:2px">${desc}</div></div>
+        ${forced ? '<span class="badge gray" style="white-space:nowrap">本版本已隐藏</span>'
+          : `<label class="check" style="margin:0;white-space:nowrap"><input type="checkbox" data-feat="${key}" ${on(key) ? 'checked' : ''}> 显示</label>`}
+      </div>`;
+    const ledgers = [
+      ['show_instruments', '📏', '计量器具', '器具台账、检定 / 有效期提醒与续期登记'],
+      ['show_medicines', '💊', '药品管理', '批号 / 效期 / 追溯码，药品结存与临期提醒'],
+      ['show_damages', '🔧', '坏件管理', '坏件登记、维修进度与报废 / 停用处置'],
+      ['show_office', '🖨️', '办公物资', '办公用品独立台账与出入库'],
+    ];
+    body.innerHTML = `<div class="card"><div class="card-body" style="max-width:760px">
+      <h3 style="margin:0 0 4px">功能设置</h3>
+      <div class="hint">按需开启 / 关闭各细分功能。<b>关闭只影响显示与候选，数据仍完整保留</b>，重新开启即可恢复。</div>
+
+      <h4 style="margin:18px 0 2px;font-size:13px;color:var(--muted);letter-spacing:.5px">物资管理</h4>
+      ${row('show_sku_alloc', '📦', '分配单号', '物资列表与编辑表单显示「分配单号」列（默认数据为 “-”；关闭时整列隐藏，已填内容保留）')}
+
+      <h4 style="margin:18px 0 2px;font-size:13px;color:var(--muted);letter-spacing:.5px">专项台账</h4>
+      ${ledgers.map(([k, ico, name, desc]) => row(k, ico, name, desc, ED().hidden_pages.includes(k.replace('show_', '')))).join('')}
+      <div class="hint" style="margin-top:12px">提示：关闭专项台账模块后，侧栏、仪表盘、全局搜索、盘库与出入库里的相关条目都不再显示；如需彻底清空数据，请到「数据维护」操作。</div>
+    </div></div>`;
+    $$('[data-feat]', body).forEach(cb => {
+      cb.onchange = async () => {
+        const key = cb.dataset.feat, val = cb.checked ? '1' : '0';
+        try {
+          await safeRun(() => api('/api/settings', { method: 'POST', body: JSON.stringify({ [key]: val }) }));
+          await refreshMeta(); refreshNav();
+          toast((cb.checked ? '已显示「' : '已隐藏「') + (labelOf[key] || key) + '」');
+        } catch {}
+        paint();
+      };
+    });
+  };
+  paint();
 }
 
 function loanRemindBody(body) {
@@ -4234,6 +4461,18 @@ function generalBody(body, s) {
     ${U.last_error ? `<div class="hint" style="margin-top:8px">上次检查未成功：${esc(U.last_error)}</div>` : ''}
     <div class="hint" style="margin-top:8px">提示：升级只替换程序文件，数据目录（数据库 / 模板 / 品牌图 / 本版特化配置）不会被覆盖。</div>
   </div></div>` : '';
+  
+  const ST = state.stats || {};
+  const statsCard = `
+  <div class="card" style="margin-top:14px"><div class="card-body" style="max-width:680px">
+    <h3 style="margin:0 0 4px">匿名部署统计</h3>
+    <div class="hint" style="margin-bottom:12px">仅在<b>首次安装</b>与<b>升级安装包后</b>各上报一次，用于了解部署规模与版本分布。上报内容只有：随机安装 ID、操作系统类型、程序版本号、时间戳与一次性随机串；<b>不含任何物资 / 单据 / 账号 / 单位名称 / IP 等信息</b>。可随时关闭。</div>
+    <label class="check"><input type="checkbox" id="g-stats" ${ST.enabled ? 'checked' : ''}> 允许匿名上报部署统计</label>
+    <div class="row-flex" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+      ${ST.dashboard ? `<a class="btn sm" href="${esc(ST.dashboard)}" target="_blank" rel="noopener noreferrer" title="在新窗口打开公开的部署统计页">📊 查看统计数据 ↗</a>` : ''}
+    </div>
+    <div class="hint" style="margin-top:8px">当前版本 V${esc(ST.version || '')}${ST.reported_version === ST.version && ST.version ? ' · 本版本已上报' + (ST.last_report ? '（' + esc(String(ST.last_report).slice(0, 16)) + '）' : '') : ' · 本版本尚未上报'}${ST.last_error ? ' · 上次上报失败：' + esc(ST.last_error) : ''}</div>
+  </div></div>`;
   body.innerHTML = `<div class="card"><div class="card-body" style="max-width:680px">
     <h3 style="margin:0 0 12px">常规</h3>
     <label class="field"><span class="lab">仓库 / 实例名称（侧栏标题、浏览器标题、登录页与互联识别名）</span><input class="input" id="g-name" value="${esc(s.instance_name || '')}" placeholder="如 示例仓库·总仓A"></label>
@@ -4274,7 +4513,7 @@ function generalBody(body, s) {
         <div class="hint">${brandHint('bg')}</div>
       </div>
     </div>
-  </div></div>${updCard}`;
+  </div></div>${updCard}${statsCard}`;
   $('#g-save', body).onclick = async () => {
     try {
       await safeRun(() => api('/api/settings', { method: 'POST', body: JSON.stringify({ instance_name: $('#g-name', body).value.trim(), company: $('#g-co', body).value.trim(), default_operator: $('#g-op', body).value.trim(), default_party: $('#g-party', body).value.trim(), default_location: $('#g-loc', body).value.trim(), peer_token: $('#g-peer', body).value.trim() }) }));
@@ -4318,6 +4557,18 @@ function generalBody(body, s) {
         toast(st.has_update ? ('发现新版本 V' + ((st.latest && st.latest.version) || '')) : '已是最新版本');
         generalBody(body, state.settings);
       } catch (e) { toast(e.message, 'err'); } finally { hide(); }
+    };
+  }
+  
+  if ($('#g-stats', body)) {
+    $('#g-stats', body).onchange = async () => {
+      const on = $('#g-stats', body).checked;
+      try {
+        const st = await api('/api/stats/config', { method: 'POST', body: JSON.stringify({ enabled: on }) });
+        state.stats = st || state.stats;
+        toast(on ? '已开启匿名部署统计' : '已关闭匿名部署统计');
+      } catch (e) { toast(e.message, 'err'); }
+      generalBody(body, state.settings);
     };
   }
 }
@@ -5414,6 +5665,38 @@ async function refreshMeta() {
   state.hasAdmin = !!(m.auth && m.auth.has_admin);   
   state.edition = m.edition || {};   
   state.update = m.update || null;   
+  state.stats = m.stats || {};       
+}
+
+
+
+
+
+function maybeStatsPrompt() {
+  const S = state.stats || {};
+  if (!S.prompt || !currentIsAdmin()) return;
+  const key = 'thm_stats_prompt_' + (S.version || '0');
+  try { if (localStorage.getItem(key) === '1') return; localStorage.setItem(key, '1'); } catch {}
+  const { el, close } = modal({
+    title: '匿名部署统计授权',
+    body: `<div style="line-height:1.9">
+      <p style="margin:2px 0 10px">是否允许匿名上报一次部署统计（用于了解部署规模与版本分布）？</p>
+      <p style="margin:0 0 6px"><b>只上报：</b>随机安装 ID、操作系统类型、程序版本号、上报时间戳与一次性随机串。</p>
+      <p style="margin:0 0 6px"><b>不会采集：</b>物资 / 单据 / 账号 / 单位名称 / IP / 设备名等任何业务或个人信息。</p>
+      <p style="margin:0">同一版本只上报一次，可随时在 <b>系统设置 → 常规 → 匿名部署统计</b> 关闭。</p>
+    </div>`,
+    foot: `<button class="btn" data-no>暂不开启</button><button class="btn primary" id="stats-allow">允许匿名统计</button>`,
+  });
+  const answer = async allow => {
+    try {
+      const st = await api('/api/stats/config', { method: 'POST', body: JSON.stringify({ enabled: allow }) });
+      state.stats = st || state.stats;
+      toast(allow ? '已开启匿名部署统计' : '已关闭匿名部署统计');
+    } catch (e) { toast(e.message, 'err'); }
+    close();
+  };
+  $('[data-no]', el).onclick = () => answer(false);
+  $('#stats-allow', el).onclick = () => answer(true);
 }
 
 
@@ -5678,6 +5961,8 @@ async function boot() {
   }
   
   if (state.setupDone === false) { renderOnboarding(); return; }
+  
+  setTimeout(maybeStatsPrompt, 800);
   
   const _r0 = readHash();
   if (_r0) { show(_r0.view, _r0.param); return; }
@@ -6079,7 +6364,7 @@ function medicineModal(item, after, opts) {
   const { el, close } = modal({ title: copy ? '复制新增药品' : (item ? '编辑药品' : '新增药品'), small: true,
     body: `<label class="field"><span class="lab">药品名称 *</span><input class="input" id="md-name" value="${esc(item ? item.name : '')}"></label>
       <div class="split"><label class="field"><span class="lab">规格型号</span><input class="input" id="md-spec" value="${esc(item ? item.spec : '')}" placeholder="如 0.25g×24粒/盒"></label>
-      <label class="field"><span class="lab">单位</span><input class="input" id="md-unit" list="unit-list" value="${esc(item ? item.unit : '')}" placeholder="如 盒 / 瓶 / 支"></label></div>
+      <label class="field"><span class="lab">单位</span><input class="input" id="md-unit" value="${esc(item ? item.unit : '')}" placeholder="如 盒 / 瓶 / 支，可输 g / kg" title="输入拼音首字母（如 h）或英文简写（如 box）带出候选；有英文简写的优先填入英文"></label></div>
       <div class="split"><label class="field"><span class="lab">物资编码</span><input class="input mono" id="md-mcode" value="${esc(item ? item.mcode : '')}" placeholder="药品自己的物资编码（不进物资管理）"></label>
       <label class="field"><span class="lab">产品批号</span><input class="input mono" id="md-batch" value="${esc(item ? item.batch : '')}" placeholder="如 240315A"></label></div>
       <div class="split"><label class="field"><span class="lab">数量（可手改）</span><input class="input num" type="number" min="0" id="md-qty" value="${item ? Number(item.stock_qty || 0) : 0}"></label>
@@ -6097,6 +6382,7 @@ function medicineModal(item, after, opts) {
         : '<div class="hint">同一药品不同批次请分条录入（批号即识别码）。填了「药品追溯码」（一盒一码）时数量默认 <b>1</b>，可手改；初始数量也可先不填，只走出入库单。</div>'}`,
     foot: `<button class="btn" data-c>取消</button><button class="btn primary" id="md-save">保存</button>` });
   $$('[data-c]', el).forEach(x => x.onclick = close);
+  bindUnitCombo($('#md-unit', el));   
   
   const showBc = (inputId, kind) => {
     const t = String($(inputId, el).value || '').trim();
@@ -6423,7 +6709,7 @@ function officeModal(item, cats, locs, after) {
       <div class="split"><label class="field"><span class="lab">编码</span><input class="input mono" id="of-code" value="${esc(item ? item.code : '')}" placeholder="如 BG-001"></label>
       <label class="field"><span class="lab">型号</span><input class="input" id="of-spec" value="${esc(item ? item.spec : '')}"></label></div>
       <div class="split"><label class="field"><span class="lab">类别</span><select class="input" id="of-cat"><option value="">— 归到「办公物资」分类 —</option>${cats.map(c => `<option value="${c.id}" ${(item && item.category_id == c.id) || (!item && defCat == c.id) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
-      <label class="field"><span class="lab">单位</span><input class="input" id="of-unit" list="unit-list" value="${esc(item ? item.unit : '')}" placeholder="个/盒/包"></label></div>
+      <label class="field"><span class="lab">单位</span><input class="input" id="of-unit" value="${esc(item ? item.unit : '')}" placeholder="个/盒/包，可输 g / kg" title="输入拼音首字母（如 g）或英文简写（如 kg）带出候选；有英文简写的优先填入英文"></label></div>
       <div class="split"><label class="field"><span class="lab">数量${item ? '（可手改）' : '（初始）'}</span><input class="input num" type="number" min="0" id="of-qty" value="${item ? Number(item.stock_qty || 0) : 0}"></label>
       <label class="field"><span class="lab">存放位置</span><select class="input" id="of-loc"><option value="">— 未设存放位置 —</option>${locs.map(l => `<option value="${esc(l)}" ${(item ? item.location : '') === l ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label></div>
       <label class="field"><span class="lab">备注</span><input class="input" id="of-rmk" value="${esc(item ? item.remark : '')}"></label>
@@ -6431,6 +6717,7 @@ function officeModal(item, cats, locs, after) {
         : '<div class="hint">办公物资可像普通物资一样在「出入库」页做进出（按编码 / 名称搜到它）；这里的初始数量相当于期初库存，也可以留 0 只走出入库单。</div>'}`,
     foot: `<button class="btn" data-c>取消</button><button class="btn primary" id="of-save">保存</button>` });
   $$('[data-c]', el).forEach(x => x.onclick = close);
+  bindUnitCombo($('#of-unit', el));   
   $('#of-save', el).onclick = async () => {
     const body = {
       name: $('#of-name', el).value.trim(), code: $('#of-code', el).value.trim(), spec: $('#of-spec', el).value.trim(),
@@ -6750,7 +7037,7 @@ function runGlobalSearch() {
   $$('[data-c]', el).forEach(x => x.onclick = close);
   api('/api/search?q=' + encodeURIComponent(q)).then(r => {
     const b = $('#gs-body', el); if (!b) return;
-    const groups = (r.groups || []).map(g => ({ ...g }));
+    const groups = (r.groups || []).filter(g => !pageHidden(g.key)).map(g => ({ ...g }));
     const peerGroups = (r.peers || []).map(p => ({ key: '__peer', label: `🌐 互联 · ${p.peer_name}（${p.host}）`, rows: p.rows.map(x => ({ ...x, peer_id: p.peer_id })) }));
     const all = groups.concat(peerGroups);
     if (!all.length) { b.innerHTML = `<div class="empty"><div class="big">🔍</div>未找到与「${esc(q)}」相关的内容（本机与互联仓库均无匹配）</div>`; return; }
@@ -6800,6 +7087,15 @@ function globalSearchInit() {
 
 
 const CHANGELOG = [
+  {
+    ver: '0.12.0', title: '匿名部署统计、专项台账逐项开关、单位简写联想、分配单号（模板预备）', date: '2026-11',
+    items: [
+      '新增<b>匿名部署统计</b>：仅首次安装 / 升级安装包后各上报一次（随机安装 ID + 操作系统 + 版本号 + 时间戳），不含任何业务数据；Windows 安装器首次安装时提供<b>隐私授权</b>勾选，覆盖升级后网页端会一次性询问；可在「系统设置 → 常规 → 匿名部署统计」随时关闭。卡片上新增 <b>「📊 查看统计数据」</b> 入口。',
+      '「系统设置」新增<b>功能设置</b>分类：专项台账（计量器具 / 药品管理 / 坏件管理 / 办公物资）可<b>逐项开关</b>。关闭后侧栏、仪表盘、全局搜索、盘库与出入库里的相关条目都不再显示，<b>数据完整保留</b>，重新开启即恢复。',
+      '物资 / 药品 / 办公物资的<b>单位输入支持简写联想</b>：输入拼音首字母（g → 个 / 根 / 克）或英文常用简写（kg / pcs / box）都能带出候选；有英文简写的单位优先填入英文（克 → g、千克 → kg），直接输中文则保留中文。',
+      '物资新增<b>「分配单号」</b>字段（默认 “-”）：为后续模板改版预留，可在「功能设置 → 物资管理」单独开启列显示；老库升级时自动补列并把既往数据写成 “-”。',
+    ],
+  },
   {
     ver: '0.11.2', title: '盘库更好用：顺序可自定义、盘点表数量口径统一、时间显示修正', date: '2026-10',
     items: [

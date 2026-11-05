@@ -9,10 +9,10 @@
 #define MyAppName "ThingsManager"
 #define MyPublisher "橙子木"
 #ifndef MyAppVer
-#define MyAppVer "0.11.2"
+#define MyAppVer "0.12.0"
 #endif
 #ifndef VerInfoVersion
-#define VerInfoVersion "0.11.2.0"
+#define VerInfoVersion "0.12.0.0"
 #endif
 #ifndef MyArch
 #define MyArch "x64"
@@ -106,6 +106,10 @@ Filename: "{app}\ThingsManager.exe"; Parameters: "--uninstall-quiet"; Flags: run
 
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM ThingsManager.exe /F"; Flags: runhidden; RunOnceId: "KillTray"
 
+[UninstallDelete]
+
+Type: files; Name: "{app}\stats-consent.json"
+
 
 
 
@@ -117,6 +121,13 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM ThingsManager.exe /F"; Flags: r
 const
   THMService = 'ThingsManager';
   THMTrayExe = 'ThingsManager.exe';
+
+var
+  StatsPage: TWizardPage;
+  StatsCheck: TNewCheckBox;
+  StatsBtn: TNewButton;
+  StatsFirstInstall: Boolean;
+  StatsPageShown: Boolean;
 
 function THMRunCapture(const CmdLine: String; var OutText: AnsiString): Integer;
 var
@@ -245,4 +256,71 @@ begin
   if THMServiceRunning then
     Result := '后台服务未能及时停止（可能仍在退出中）。' + #13#10 +
       '请在任务管理器 / 服务中确认 ThingsManager 已停止后再运行安装程序。';
+end;
+
+(* ============================================================
+   匿名部署统计 · 隐私授权（仅首次安装）
+   - 首次安装：向导新增「隐私授权」页（默认不勾选 = 不上报），
+     用户选择写入安装目录的 stats-consent.json，服务端首次启动读取一次后删除。
+   - 覆盖升级：不显示此页、不写授权文件（由网页端在升级后一次性提示）。
+   ============================================================ *)
+procedure THMStatsPrivacy(Sender: TObject);
+begin
+  MsgBox(
+    'ThingsManager 匿名部署统计说明' + #13#10 + #13#10 +
+    '只上报以下内容：' + #13#10 +
+    '· 一个随机安装 ID（UUID，不含设备名 / 用户名 / IP）' + #13#10 +
+    '· 操作系统类型（如 windows / linux）' + #13#10 +
+    '· 程序版本号（如 0.12.0）' + #13#10 +
+    '· 上报时间戳与一次性随机串（用于防重放校验）' + #13#10 + #13#10 +
+    '不采集：物资数据、单据、账号、单位名称、IP、MAC、浏览器信息等任何业务或个人信息。' + #13#10 + #13#10 +
+    '发送时机：仅首次安装与升级安装包后各上报一次，同一版本不重复。' + #13#10 +
+    '关闭方式：系统设置 → 常规 → 匿名部署统计（随时可关闭）。',
+    mbInformation, MB_OK);
+end;
+
+procedure InitializeWizard();
+begin
+  StatsFirstInstall := not FileExists(ExpandConstant('{app}\server.js'));
+  if not StatsFirstInstall then Exit;
+
+  StatsPage := CreateCustomPage(wpSelectTasks, '隐私授权',
+    '是否允许匿名上报部署统计（仅首次安装 / 升级后各一次，不含任何业务数据；可随时在系统设置中关闭）');
+  StatsCheck := TNewCheckBox.Create(StatsPage);
+  StatsCheck.Parent := StatsPage.Surface;
+  StatsCheck.Left := 0;
+  StatsCheck.Top := 0;
+  StatsCheck.Width := StatsPage.SurfaceWidth;
+  StatsCheck.Caption := '我同意匿名上报部署统计（点下方按钮可查看隐私说明）';
+  StatsCheck.Checked := False;
+
+  StatsBtn := TNewButton.Create(StatsPage);
+  StatsBtn.Parent := StatsPage.Surface;
+  StatsBtn.Left := 0;
+  StatsBtn.Top := ScaleY(56);
+  StatsBtn.Width := ScaleX(150);
+  StatsBtn.Caption := '查看隐私说明';
+  StatsBtn.OnClick := @THMStatsPrivacy;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (StatsPage <> nil) and (PageID = StatsPage.ID) and (not StatsFirstInstall);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (StatsPage <> nil) and (CurPageID = StatsPage.ID) then
+    StatsPageShown := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Consent: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  if (not StatsPageShown) or (StatsCheck = nil) then Exit;
+  if StatsCheck.Checked then Consent := 'true' else Consent := 'false';
+  SaveStringToFile(ExpandConstant('{app}\stats-consent.json'),
+    '{"consent":' + Consent + ',"source":"installer"}', False);
 end;

@@ -24,7 +24,7 @@ const { spawnSync, spawn } = require('child_process');
 
 
 
-const APP_VERSION = '0.11.2';
+const APP_VERSION = '0.12.0';
 
 const ROOT = __dirname;
 
@@ -230,6 +230,7 @@ CREATE TABLE IF NOT EXISTS skus(
   location TEXT NOT NULL DEFAULT '',
   active INTEGER NOT NULL DEFAULT 1,
   remark TEXT NOT NULL DEFAULT '',
+  alloc_no TEXT NOT NULL DEFAULT '-',
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS documents(
@@ -338,6 +339,11 @@ ensureColumn('skus', 'location_id', 'INTEGER DEFAULT NULL');
 ensureColumn('skus', 'kind', "TEXT NOT NULL DEFAULT 'sku'");
 
 ensureColumn('skus', 'init_qty', 'INTEGER NOT NULL DEFAULT 0');
+
+let hasAllocCol = false;
+try { hasAllocCol = db.prepare('PRAGMA table_info(skus)').all().some(c => c.name === 'alloc_no'); } catch {}
+ensureColumn('skus', 'alloc_no', "TEXT NOT NULL DEFAULT '-'");
+if (!hasAllocCol) { try { db.exec("UPDATE skus SET alloc_no='-' WHERE alloc_no IS NULL OR alloc_no=''"); } catch {} }
 ensureColumn('document_lines', 'location', "TEXT NOT NULL DEFAULT ''"); 
 
 (function migrateRoles() {
@@ -779,6 +785,12 @@ function settingsObj() {
   return {
     default_operator: o.default_operator || '', default_party: o.default_party || '', default_location: o.default_location || '', company: o.company || '', instance_name: o.instance_name || '', peer_token: o.peer_token || '', auth_mode: o.auth_mode || 'open', brand_logo: o.brand_logo || '', brand_bg: o.brand_bg || '',
     loan_remind: o.loan_remind || '1', loan_default_days: o.loan_default_days || '', 
+    
+    show_instruments: o.show_instruments === undefined ? '1' : o.show_instruments,
+    show_medicines: o.show_medicines === undefined ? '1' : o.show_medicines,
+    show_damages: o.show_damages === undefined ? '1' : o.show_damages,
+    show_office: o.show_office === undefined ? '1' : o.show_office,
+    show_sku_alloc: o.show_sku_alloc === undefined ? '0' : o.show_sku_alloc, 
     thm_prefer_ip: o.thm_prefer_ip || '', 
     auto_backup: o.auto_backup || '0', auto_backup_days: o.auto_backup_days || '7', auto_backup_hour: o.auto_backup_hour || '4', auto_backup_last: o.auto_backup_last || '', 
     update_source: o.update_source || 'github', update_auto: o.update_auto === undefined ? '1' : o.update_auto, 
@@ -986,6 +998,7 @@ function headerToField(h) {
   if (t.includes('序号') || /^(no|num|#|行号)$/.test(t)) return 'no';
   if (t.includes('管理') && t.includes('sn')) return 'sn_managed';
   if (t === 'sn' || t.includes('序列号') || (t.includes('sn') && !t.includes('管理'))) return 'sn';
+  if (t.includes('分配单号') || t === 'alloc_no' || t === 'alloc') return 'alloc_no';   
   if (t.includes('库位') || t.includes('仓位') || t.includes('存放')) return 'location';
   if (t.includes('编码') || t.includes('sku') || t.includes('品号') || t.includes('物料号')) return 'sku_code';
   if (t.includes('规格') || t.includes('型号')) return 'spec';
@@ -1141,12 +1154,12 @@ function fmtRowsForDoc(doc, lines) {
       qty = Math.abs(l.qty);
       if (snManaged) { snText = l.sn; qty = sns.length; total += qty; }
       else total += qty;
-      records.push({ sku_code: l.sku_code, name: l.name, spec: l.spec, unit: l.unit, qty, sn: snText, remark, location: (l.location || (sku ? sku.location : '') || ''), snManaged, _sns: sns });
+      records.push({ sku_code: l.sku_code, name: l.name, spec: l.spec, unit: l.unit, qty, sn: snText, remark, location: (l.location || (sku ? sku.location : '') || ''), snManaged, alloc_no: (sku && sku.alloc_no) || '-', _sns: sns });
     } else {
       const book = l.book_qty, actual = l.actual_qty, diff = actual - book;
       const L = lastCountActual(l.sku_id, doc.id);
       const snNote = l.sn || '';
-      records.push({ sku_code: l.sku_code, name: l.name, spec: l.spec, unit: l.unit, category: catNameOf(sku), location: (l.location || (sku ? sku.location : '') || ''), book_qty: book, actual_qty: actual, diff, last_qty: L, change_qty: book - L, calc_qty: actual, sn: snNote, remark: (l.remark || (sku ? sku.remark : '') || ''), snManaged, _sns: [] });
+      records.push({ sku_code: l.sku_code, name: l.name, spec: l.spec, unit: l.unit, category: catNameOf(sku), location: (l.location || (sku ? sku.location : '') || ''), book_qty: book, actual_qty: actual, diff, last_qty: L, change_qty: book - L, calc_qty: actual, sn: snNote, remark: (l.remark || (sku ? sku.remark : '') || ''), snManaged, alloc_no: (sku && sku.alloc_no) || '-', _sns: [] });
     }
   }
   return { records, total };
@@ -1176,9 +1189,9 @@ async function exportInventory(opts) {
     if (onlyStock && sku.sn_managed && snInCount(sku.id) === 0 && qty === 0) continue;
     const sns = sku.sn_managed ? inStockSns(sku.id).map(s => s.sn) : [];
     if (includeSn && sku.sn_managed && sns.length) {
-      for (const sn of sns) rows.push({ sku_code: sku.sku_code, name: sku.name, spec: sku.spec, unit: sku.unit, qty: 1, sn, location: sku.location, category: catNameOf(sku), sn_managed: '是', remark: sku.remark, snManaged: true, _sns: [] });
+      for (const sn of sns) rows.push({ sku_code: sku.sku_code, name: sku.name, spec: sku.spec, unit: sku.unit, qty: 1, sn, location: sku.location, category: catNameOf(sku), sn_managed: '是', remark: sku.remark, snManaged: true, alloc_no: sku.alloc_no || '-', _sns: [] });
     } else {
-      rows.push({ sku_code: sku.sku_code, name: sku.name, spec: sku.spec, unit: sku.unit, qty, sn: sku.sn_managed ? sns.join('\n') : '', location: sku.location, category: catNameOf(sku), sn_managed: sku.sn_managed ? '是' : '否', remark: sku.remark, snManaged: sku.sn_managed, _sns: includeSn ? sns : [] });
+      rows.push({ sku_code: sku.sku_code, name: sku.name, spec: sku.spec, unit: sku.unit, qty, sn: sku.sn_managed ? sns.join('\n') : '', location: sku.location, category: catNameOf(sku), sn_managed: sku.sn_managed ? '是' : '否', remark: sku.remark, snManaged: sku.sn_managed, alloc_no: sku.alloc_no || '-', _sns: includeSn ? sns : [] });
     }
   }
   const dp = dateParts(opts.date);
@@ -1877,12 +1890,12 @@ app.post('/api/logs/clear', wrap((req, res) => {
 
 function saveSettingsAll(body) {
   const s = settingsObj();
-  for (const k of ['default_operator', 'default_party', 'default_location', 'company', 'instance_name', 'peer_token', 'loan_remind', 'loan_default_days', 'auto_backup', 'auto_backup_days', 'auto_backup_hour', 'thm_host', 'thm_port', 'thm_prefer_ip']) if (typeof body[k] === 'string') setSetting(k, body[k]);
+  for (const k of ['default_operator', 'default_party', 'default_location', 'company', 'instance_name', 'peer_token', 'loan_remind', 'loan_default_days', 'auto_backup', 'auto_backup_days', 'auto_backup_hour', 'thm_host', 'thm_port', 'thm_prefer_ip', 'show_instruments', 'show_medicines', 'show_damages', 'show_office', 'show_sku_alloc']) if (typeof body[k] === 'string') setSetting(k, body[k]);
   return settingsObj();
 }
 
 app.get('/api/health', (req, res) => ok(res, { time: now(), version: 1 }));
-app.get('/api/meta', (req, res) => ok(res, { settings: settingsObj(), templates: templateList(), docTypes: DOC_META, brandLimits: BRAND_LIMITS, edition: EDITION, update: updateBrief(), auth: { mode: authMode(), current: publicUser(sessionUser(req)), has_admin: adminCount() > 0 }, interlink: { count: sget('SELECT COUNT(*) AS c FROM peers WHERE enabled=1').c }, dev: { flow: true, extauth: devEnabled('extauth'), dingtalk: devEnabled('dingtalk') }, setup: { done: isSetupDone() }, data_dir: DATA_DIR, desktop: !!(process.env.THM_DESKTOP && process.env.THM_DESKTOP !== '0'), listen: { host: LISTEN_HOST, port: PORT }, https: { enable: httpsCfg().enable, port: httpsCfg().port, urls: httpsUrls(httpsCfg().port) } }));
+app.get('/api/meta', (req, res) => ok(res, { settings: settingsObj(), templates: templateList(), docTypes: DOC_META, brandLimits: BRAND_LIMITS, edition: EDITION, update: updateBrief(), stats: statsInfo(), auth: { mode: authMode(), current: publicUser(sessionUser(req)), has_admin: adminCount() > 0 }, interlink: { count: sget('SELECT COUNT(*) AS c FROM peers WHERE enabled=1').c }, dev: { flow: true, extauth: devEnabled('extauth'), dingtalk: devEnabled('dingtalk') }, setup: { done: isSetupDone() }, data_dir: DATA_DIR, desktop: !!(process.env.THM_DESKTOP && process.env.THM_DESKTOP !== '0'), listen: { host: LISTEN_HOST, port: PORT }, https: { enable: httpsCfg().enable, port: httpsCfg().port, urls: httpsUrls(httpsCfg().port) } }));
 
 
 
@@ -1930,6 +1943,8 @@ const API_DOC_GROUPS = [
     ['GET', '/api/update/status', '版本更新状态（更新源未配置时 available:false，设置页不显示该项）'],
     ['POST', '/api/update/check', '立即检查新版本（默认 GitHub 源，请求失败自动降级到 Gitee）', 'admin'],
     ['POST', '/api/update/config', '保存更新检查设置（首选更新源 / 是否每日自动检查）', 'admin'],
+    ['GET', '/api/stats', '匿名部署统计状态（是否授权 / 本版本是否已上报 / 待授权提示）'],
+    ['POST', '/api/stats/config', '开启或关闭匿名部署统计（仅首次安装与升级后各上报一次，可随时关闭）', 'admin'],
   ] },
   { name: '基础资料：分类 / 存放位置', hint: '物资类别与「仓库→分区」二级库位', items: [
     ['GET', '/api/categories', '物资类别列表（按 sort 排序）'],
@@ -2115,7 +2130,7 @@ const API_DOC_GROUPS = [
     ['POST', '/api/mail/due/run', '立即执行一次「到期档位提醒」检查', 'admin'],
     ['POST', '/api/mail/resend', '手工补发：按所选类型（remind / due）与归属日立即补发，忽略今天已发 / 未到间隔限制', 'admin'],
     ['GET', '/api/mail/logs', '邮件发送 / 漏发记录（近 N 天概览）'],
-    ['GET', '/api/docs-site/index', '使用文档目录树（static/docs/** + 开发机源码 docs/*.md）'],
+    ['GET', '/api/docs-site/index', '使用文档目录树（static/docs/** + 开发机源码 dictionary/*.md）'],
     ['GET', '/api/docs-site/file', '读取单篇文档原文（?p=相对路径；@dev/ 前缀为源码目录文档）'],
     ['GET', '/api/search', '全局搜索（本机各台账 + 在线互联仓库）'],
     ['POST', '/api/brand/:kind', '上传 Logo / 登录背景（kind = logo / bg；自动按格式/大小/尺寸限制校验）', 'admin'],
@@ -2519,6 +2534,7 @@ app.post('/api/skus', wrap((req, res) => {
   const r = iSku.run(String(b.sku_code).trim(), String(b.name).trim(), (b.spec || '').trim(), (b.unit || '').trim(), b.sn_managed ? 1 : 0, loc.location, cat, (b.remark || '').trim(), now());
   const id = Number(r.lastInsertRowid);
   if (loc.location_id) db.prepare('UPDATE skus SET location_id=? WHERE id=?').run(loc.location_id, id);
+  if (b.alloc_no !== undefined) db.prepare('UPDATE skus SET alloc_no=? WHERE id=?').run(String(b.alloc_no || '').trim() || '-', id);
   ok(res, skuById(id));
 }));
 app.put('/api/skus/:id', wrap((req, res) => {
@@ -2532,8 +2548,9 @@ app.put('/api/skus/:id', wrap((req, res) => {
   }
   const cat = b.category_id !== undefined && b.category_id !== '' ? Number(b.category_id) : (sku.category_id || null);
   const loc = skuLocInput(b, sku);
-  db.prepare('UPDATE skus SET sku_code=?, name=?, spec=?, unit=?, sn_managed=?, location=?, location_id=?, category_id=?, remark=?, active=? WHERE id=?')
-    .run(code, (b.name || sku.name).trim(), (b.spec ?? sku.spec).trim(), (b.unit ?? sku.unit).trim(), b.sn_managed ? 1 : 0, loc.location, loc.location_id, cat, (b.remark ?? sku.remark).trim(), b.active === undefined ? sku.active : (b.active ? 1 : 0), id);
+  const alloc = b.alloc_no === undefined ? (sku.alloc_no || '-') : (String(b.alloc_no || '').trim() || '-');
+  db.prepare('UPDATE skus SET sku_code=?, name=?, spec=?, unit=?, sn_managed=?, location=?, location_id=?, category_id=?, remark=?, active=?, alloc_no=? WHERE id=?')
+    .run(code, (b.name || sku.name).trim(), (b.spec ?? sku.spec).trim(), (b.unit ?? sku.unit).trim(), b.sn_managed ? 1 : 0, loc.location, loc.location_id, cat, (b.remark ?? sku.remark).trim(), b.active === undefined ? sku.active : (b.active ? 1 : 0), alloc, id);
   ok(res, sget(SKU_SELECT + ' WHERE s.id=?', id));
 }));
 app.post('/api/skus/:id/toggle', wrap((req, res) => {
@@ -2746,7 +2763,7 @@ app.post('/api/export/preview-table', asy(async (req, res) => {
   const records = [];
   let total = 0;
   for (const L of lines) {
-    records.push({ sku_code: L.sku.sku_code, name: L.sku.name, spec: L.sku.spec, unit: L.sku.unit, qty: L.qty, remark: '', location: L.location || L.sku.location, snManaged: L.snManaged, _sns: L.sns, sn: L.snManaged ? L.sns.join('\n') : '' });
+    records.push({ sku_code: L.sku.sku_code, name: L.sku.name, spec: L.sku.spec, unit: L.sku.unit, qty: L.qty, remark: '', location: L.location || L.sku.location, snManaged: L.snManaged, _sns: L.sns, sn: L.snManaged ? L.sns.join('\n') : '', alloc_no: L.sku.alloc_no || '-' });
     total += L.qty;
   }
   const pvDay = validYmd(body.date) || today();
@@ -2811,8 +2828,8 @@ async function templatePreviewPng(type) {
   const hr = ws.getRow(headerRow);
   for (let c = 1; c <= Math.min(ws.columnCount || 0, 14); c++) { const t = cellText(hr, c).trim(); if (!t) break; headers.push(t); }
   const fields = headers.map(h => headerToField(h));
-  const sampleVal = f => ({ no: '1', sku_code: 'DEMO-0001', name: '示例物资', spec: '型号-示例', unit: '件', qty: '100', category: '示例类别', location: '示例库位', last: '0', change: '0', calc: '100', actual: '100', sn: 'SN-1001', sn_managed: '否', remark: '示例' })[f] || '';
-  const sampleVal2 = f => ({ no: '2', sku_code: 'DEMO-0002', name: '示例物资B', spec: '', unit: '台', qty: '3', category: '示例类别', location: '示例库位', last: '0', change: '0', calc: '3', actual: '3', sn: '', sn_managed: '是', remark: '' })[f] || '';
+  const sampleVal = f => ({ no: '1', sku_code: 'DEMO-0001', name: '示例物资', spec: '型号-示例', unit: '件', qty: '100', category: '示例类别', location: '示例库位', last: '0', change: '0', calc: '100', actual: '100', sn: 'SN-1001', sn_managed: '否', remark: '示例', alloc_no: '-' })[f] || '';
+  const sampleVal2 = f => ({ no: '2', sku_code: 'DEMO-0002', name: '示例物资B', spec: '', unit: '台', qty: '3', category: '示例类别', location: '示例库位', last: '0', change: '0', calc: '3', actual: '3', sn: '', sn_managed: '是', remark: '', alloc_no: '-' })[f] || '';
   const rowsCells = [fields.map(f => sampleVal(f)), fields.map(f => sampleVal2(f))];
   const foot = [];
   for (let r = dataStart + 1; r <= Math.min(dataStart + 3, ws.rowCount || 0); r++) { const a = rowText(r, 14); if (a.length) foot.push(a.map(x => resolveTokens(x, ctx)).join('   ')); }
@@ -2960,8 +2977,8 @@ async function docTableFor(type, records, ctx) {
 }
 
 function layoutSampleRows(layout) {
-  const v1 = f => ({ no: 1, sku_code: 'DEMO-0001', name: '示例物资', spec: '型号-示例', unit: '件', qty: 100, category: '示例类别', location: '示例库位', last_qty: 0, change_qty: 0, calc_qty: 100, actual_qty: 100, book_qty: 100, diff: 0, sn: 'SN-1001', sn_managed: '否', remark: '示例' }[f]);
-  const v2 = f => ({ no: 2, sku_code: 'DEMO-0002', name: '示例物资B', spec: '', unit: '台', qty: 3, category: '示例类别', location: '示例库位', last_qty: 0, change_qty: 0, calc_qty: 3, actual_qty: 3, book_qty: 3, diff: 0, sn: '', sn_managed: '是', remark: '' }[f]);
+  const v1 = f => ({ no: 1, sku_code: 'DEMO-0001', name: '示例物资', spec: '型号-示例', unit: '件', qty: 100, category: '示例类别', location: '示例库位', last_qty: 0, change_qty: 0, calc_qty: 100, actual_qty: 100, book_qty: 100, diff: 0, sn: 'SN-1001', sn_managed: '否', remark: '示例', alloc_no: '-' }[f]);
+  const v2 = f => ({ no: 2, sku_code: 'DEMO-0002', name: '示例物资B', spec: '', unit: '台', qty: 3, category: '示例类别', location: '示例库位', last_qty: 0, change_qty: 0, calc_qty: 3, actual_qty: 3, book_qty: 3, diff: 0, sn: '', sn_managed: '是', remark: '', alloc_no: '-' }[f]);
   return [layout.cols.map(c => (c.field ? (v1(c.field) === undefined ? '' : v1(c.field)) : '')), layout.cols.map(c => (c.field ? (v2(c.field) === undefined ? '' : v2(c.field)) : ''))];
 }
 function sampleCtx(type) {
@@ -3010,7 +3027,7 @@ function computeCountRows(ids) {
     if (!sku) continue;
     const book = sku.sn_managed ? snInCount(id) : (stock.get(id) || 0);
     const L = lastCountActual(id);
-    out.push({ sku_id: id, sku_code: sku.sku_code, name: sku.name, spec: sku.spec, unit: sku.unit, location: sku.location, category: catNameOf(sku), sn_managed: sku.sn_managed, last: L, change: 0, calc: book, actual: book, remark: sku.remark || '' });
+    out.push({ sku_id: id, sku_code: sku.sku_code, name: sku.name, spec: sku.spec, unit: sku.unit, location: sku.location, category: catNameOf(sku), sn_managed: sku.sn_managed, last: L, change: 0, calc: book, actual: book, remark: sku.remark || '', alloc_no: sku.alloc_no || '-' });
   }
   return countOrderSort(out);
 }
@@ -3170,7 +3187,7 @@ app.post('/api/export/preview', asy(async (req, res) => {
     let total = 0;
     for (const L of lines) {
       const isIn = type === 'in';
-      records.push({ sku_code: L.sku.sku_code, name: L.sku.name, spec: L.sku.spec, unit: L.sku.unit, qty: L.qty, remark: '', location: L.location || L.sku.location, snManaged: L.snManaged, _sns: L.sns, sn: L.snManaged ? L.sns.join('\n') : '' });
+      records.push({ sku_code: L.sku.sku_code, name: L.sku.name, spec: L.sku.spec, unit: L.sku.unit, qty: L.qty, remark: '', location: L.location || L.sku.location, snManaged: L.snManaged, _sns: L.sns, sn: L.snManaged ? L.sns.join('\n') : '', alloc_no: L.sku.alloc_no || '-' });
       total += L.qty;
     }
     const ctx = { doc_no: (DOC_META[type].prefix || '') + '预览', date: today(), party: body.party || '', operator: body.operator || getSetting('default_operator', ''), location: (body.location || '').trim() || ([...new Set(lines.map(L => L.location).filter(Boolean))][0] || ''), remark: body.remark || '', company: getSetting('company', ''), total_qty: total, total_lines: records.length, type };
@@ -3190,14 +3207,14 @@ app.post('/api/export/preview', asy(async (req, res) => {
       const calc = actual;                            
       const change = actual - last;                   
       const rm = (o.remark != null && String(o.remark) !== '') ? String(o.remark) : (base.remark || '');   
-      return { sku_code: base.sku_code, name: base.name, spec: base.spec, unit: base.unit, category: base.category, location: base.location, book_qty: calc, calc_qty: calc, last_qty: last, change_qty: change, actual_qty: actual, diff: actual - calc, remark: rm, _sns: [] };
+      return { sku_code: base.sku_code, name: base.name, spec: base.spec, unit: base.unit, category: base.category, location: base.location, book_qty: calc, calc_qty: calc, last_qty: last, change_qty: change, actual_qty: actual, diff: actual - calc, remark: rm, alloc_no: base.alloc_no || '-', _sns: [] };
     });
     const dp = dateParts(body.date);
     
     (body.free_rows || []).forEach(f => {
       const n2 = (v) => { const x = parseInt(v, 10); return Number.isFinite(x) ? x : 0; };
       const act = n2(f.actual);
-      records.push({ sku_code: f.code || '', name: f.name || '', spec: f.model || '', unit: f.unit || '', category: f.category || '', location: f.loc || '', book_qty: act, calc_qty: act, last_qty: n2(f.last), change_qty: n2(f.change), actual_qty: act, diff: 0, remark: f.remark || '', _sns: [] });
+      records.push({ sku_code: f.code || '', name: f.name || '', spec: f.model || '', unit: f.unit || '', category: f.category || '', location: f.loc || '', book_qty: act, calc_qty: act, last_qty: n2(f.last), change_qty: n2(f.change), actual_qty: act, diff: 0, remark: f.remark || '', alloc_no: f.alloc_no || '-', _sns: [] });
     });
     const ctx = { doc_no: body.doc_no || '', date: `${dp.year}-${dp.month}-${dp.day}`, year: dp.year, month: dp.month, day: dp.day, party: '', operator: body.operator || getSetting('default_operator', ''), location: body.location || getSetting('default_location', ''), remark: body.remark || '', company: body.company || getSetting('company', ''), total_qty: records.length, total_lines: records.length, type: 'count' };
     const buf = await renderToBuffer('count', records, ctx);
@@ -3880,6 +3897,135 @@ app.post('/api/update/config', wrap((req, res) => {
   if (typeof b.auto === 'string') setSetting('update_auto', b.auto === '1' ? '1' : '0');
   ok(res, updateState());
 }));
+
+
+
+
+
+
+
+
+const STATS_DEFAULT_ENDPOINT = 'https://thingsmanager.windowsxp.zip';
+const STATS_ENDPOINT = String(process.env.THM_STATS_ENDPOINT || STATS_DEFAULT_ENDPOINT).replace(/\/+$/, '');
+const STATS_SECRET = '01a1aab3-6d81-7172-af9c-e47cb8e8661e';
+const STATS_CONSENT_FILE = path.join(ROOT, 'stats-consent.json');
+const STATS_DELAY_MS = (() => { const n = parseInt(process.env.THM_STATS_DELAY_MS, 10); return Number.isInteger(n) && n >= 0 ? n : 15000; })();
+const STATS_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let STATS_SENDING = false;
+
+function statsConsent() { return getSetting('stats_consent', ''); }
+
+function statsDeviceId() {
+  let id = String(getSetting('stats_device_id', '') || '');
+  if (!STATS_UUID_RE.test(id)) { id = crypto.randomUUID(); setSetting('stats_device_id', id); }
+  return id;
+}
+
+
+
+
+function statsApplyInstallerConsent() {
+  try {
+    if (!fs.existsSync(STATS_CONSENT_FILE)) return false;
+    const o = JSON.parse(fs.readFileSync(STATS_CONSENT_FILE, 'utf8')) || {};
+    let applied = false;
+    if (typeof o.consent === 'boolean' && statsConsent() === '') {
+      setSetting('stats_consent', o.consent ? '1' : '0');
+      setSetting('stats_consent_at', now());
+      applied = true;
+    }
+    fs.unlinkSync(STATS_CONSENT_FILE);
+    return applied;
+  } catch { return false; }   
+}
+
+function statsInfo() {
+  
+  if (statsApplyInstallerConsent()) {
+    setSetting('stats_prompt_pending', '0');
+    if (statsConsent() === '1' && getSetting('stats_reported_version', '') !== APP_VERSION) {
+      statsReportNow().catch(() => {});
+    }
+  }
+  const c = statsConsent();
+  return {
+    enabled: c === '1',
+    decided: c !== '',
+    prompt: getSetting('stats_prompt_pending', '0') === '1',
+    version: APP_VERSION,
+    reported_version: getSetting('stats_reported_version', ''),
+    last_report: getSetting('stats_last_report', ''),
+    last_error: getSetting('stats_last_error', ''),
+    dashboard: STATS_ENDPOINT + '/',   
+  };
+}
+
+async function statsReportNow() {
+  if (statsConsent() !== '1') return { ok: false, skipped: '未授权' };
+  if (STATS_SENDING) return { ok: false, skipped: '正在上报' };
+  STATS_SENDING = true;
+  const device_id = statsDeviceId();
+  const timestamp = Date.now();
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const token = crypto.createHmac('sha256', STATS_SECRET).update(`${device_id}:${timestamp}:${nonce}`).digest('hex');
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch(STATS_ENDPOINT + '/api/deploy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id, platform: process.platform, version: APP_VERSION, timestamp, nonce, token }),
+      signal: ctl.signal,
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+    setSetting('stats_reported_version', APP_VERSION);
+    setSetting('stats_last_report', now());
+    setSetting('stats_last_error', '');
+    return { ok: true, count: j.count, is_new: !!j.isNew };
+  } catch (e) {
+    const msg = (e && e.name === 'AbortError') ? '请求超时' : String((e && e.message) || e);
+    setSetting('stats_last_error', msg);
+    return { ok: false, error: msg };
+  } finally {
+    clearTimeout(timer);
+    STATS_SENDING = false;
+  }
+}
+
+
+function statsBoot() {
+  statsApplyInstallerConsent();
+  const c = statsConsent();
+  if (getSetting('stats_seen_version', '') !== APP_VERSION) setSetting('stats_seen_version', APP_VERSION);
+  if (c === '') setSetting('stats_prompt_pending', '1');        
+  else if (c === '0') setSetting('stats_prompt_pending', '0');  
+  return c === '1' && getSetting('stats_reported_version', '') !== APP_VERSION;
+}
+function scheduleStatsReport(need) {
+  if (!need) return;
+  setTimeout(() => {
+    statsReportNow().then(r => {
+      if (r && r.ok) console.log(`匿名部署统计：已上报（V${APP_VERSION}）`);
+      else if (r && r.error) console.warn('匿名部署统计：上报失败（' + r.error + '），下次启动重试');
+    }).catch(() => {});
+  }, STATS_DELAY_MS);
+}
+app.get('/api/stats', wrap((req, res) => {
+  if (!needLogin(req, res)) return;
+  ok(res, statsInfo());
+}));
+app.post('/api/stats/config', asy(async (req, res) => {
+  if (!needAdmin(req, res)) return;
+  const b = req.body || {};
+  const on = b.enabled === true || b.enabled === '1' || b.enabled === 1;
+  setSetting('stats_consent', on ? '1' : '0');
+  setSetting('stats_prompt_pending', '0');
+  
+  if (on && getSetting('stats_reported_version', '') !== APP_VERSION) await statsReportNow();
+  ok(res, statsInfo());
+}));
+
 
 app.get('/api/edition', wrap((req, res) => {
   if (!needLogin(req, res)) return;
@@ -5017,7 +5163,7 @@ function parseOpeningSheet(buffer) {
       const num = k => { const s = cell(k); return s === '' ? '' : (parseInt(s.replace(/[,，]/g, ''), 10) || 0); };
       const qty = {};
       for (const [k] of QTY_FIELDS) { const v = num(k); if (v !== '' || /库存|数量|盘点/.test(cell(k))) qty[k] = v; else qty[k] = ''; }
-      rows.push({ code, name: cell('name'), spec: cell('spec'), unit: cell('unit'), category: cell('category'), loc: cell('location'), qty, remark: cell('remark') });
+      rows.push({ code, name: cell('name'), spec: cell('spec'), unit: cell('unit'), category: cell('category'), loc: cell('location'), qty, remark: cell('remark'), alloc_no: cell('alloc_no') });
     }
     const colHas = {};
     const colVal = {};
@@ -5124,6 +5270,7 @@ app.post('/api/import/opening-xlsx/confirm', wrap((req, res) => {
           
           db.prepare('UPDATE skus SET name=?, spec=?, unit=?, location=?, location_id=?, category_id=?, remark=?, active=1 WHERE id=?')
             .run(name || sku.name, spec, unit, locName || sku.location, locId !== null ? locId : sku.location_id, catId !== null ? catId : sku.category_id, (r0.remark || '').trim() || sku.remark, sku.id);
+          if (String(r0.alloc_no || '').trim()) db.prepare('UPDATE skus SET alloc_no=? WHERE id=?').run(String(r0.alloc_no).trim(), sku.id);
           updated++;
           if (mode === 'add' && qty > 0 && !sku.sn_managed) lines.push({ sku_id: sku.id, qty });
           else if (mode === 'add' && qty > 0) zeroSkipped++; 
@@ -5135,6 +5282,7 @@ app.post('/api/import/opening-xlsx/confirm', wrap((req, res) => {
       const sku = skuById(Number(ri.lastInsertRowid));
       createdSkus.push(sku.id);
       if (locId) db.prepare('UPDATE skus SET location_id=? WHERE id=?').run(locId, sku.id);
+      if (String(r0.alloc_no || '').trim()) db.prepare('UPDATE skus SET alloc_no=? WHERE id=?').run(String(r0.alloc_no).trim(), sku.id);
       created++;
       if (qty > 0) lines.push({ sku_id: sku.id, qty });
       else zeroSkipped++;
@@ -6657,7 +6805,7 @@ app.get('/api/mail/logs', wrap((req, res) => {
 
 
 const DOCS_DIR = path.join(STATIC_DIR, 'docs');
-const DOCS_DEV_DIR = path.join(ROOT, 'docs');
+const DOCS_DEV_DIR = path.join(ROOT, 'dictionary');   
 function docsWalk(dir, prefix, out) {
   let list = [];
   try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
@@ -6709,7 +6857,7 @@ app.get('/api/docs-site/index', wrap((req, res) => {
     if (rest.length) groups.push({ title: groups.length ? '其它' : '使用手册', items: rest });
   }
   const dev = docsWalk(DOCS_DEV_DIR, '', []).map(rel => ({ path: '@dev/' + rel, title: docsTitleOf(path.join(DOCS_DEV_DIR, rel), rel) }));
-  if (dev.length) groups.push({ title: '开发 / 运维文档', items: dev, note: '来自源码目录 docs/，发布包里不含这些文件' });
+  if (dev.length) groups.push({ title: '开发 / 运维文档', items: dev, note: '来自源码目录 dictionary/，发布包里不含这些文件' });
   const flat = groups.flatMap(g => g.items.map(it => it.path));
   const home = flat.find(p => /^index\.md$/i.test(p)) || flat[0] || '';
   ok(res, { groups, total: flat.length, home, app_version: APP_VERSION });
@@ -7166,6 +7314,7 @@ function isLoopback(h) { const x = String(h).toLowerCase(); return ['127.0.0.1',
 const LOOPBACK_HOST = '127.0.0.1';
 ensureSuperFromCfg(); 
 ensureTemplates();
+const STATS_BOOT_NEED_REPORT = statsBoot();   
 setTimeout(() => { try { if (templateList().some(t => !t.exists)) {} } catch {} }, 0);
 function startListen() {
   
@@ -7195,3 +7344,4 @@ scheduleMailRemind();
 scheduleAutoBackup();
 scheduleLogCleanup();
 scheduleUpdateCheck();
+scheduleStatsReport(STATS_BOOT_NEED_REPORT);
