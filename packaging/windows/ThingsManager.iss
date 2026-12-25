@@ -9,10 +9,10 @@
 #define MyAppName "ThingsManager"
 #define MyPublisher "橙子木"
 #ifndef MyAppVer
-#define MyAppVer "0.12.1"
+#define MyAppVer "0.13.0"
 #endif
 #ifndef VerInfoVersion
-#define VerInfoVersion "0.12.1.0"
+#define VerInfoVersion "0.13.0.0"
 #endif
 #ifndef MyArch
 #define MyArch "x64"

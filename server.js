@@ -24,7 +24,7 @@ const { spawnSync, spawn } = require('child_process');
 
 
 
-const APP_VERSION = '0.12.1';
+const APP_VERSION = '0.13.0';
 
 const ROOT = __dirname;
 
@@ -256,7 +256,8 @@ CREATE TABLE IF NOT EXISTS document_lines(
   qty INTEGER NOT NULL DEFAULT 0,
   sn TEXT NOT NULL DEFAULT '',
   remark TEXT NOT NULL DEFAULT '',
-  location TEXT NOT NULL DEFAULT ''   -- 明细行“存放位置”：建单时默认带出物资预配置的存放位置，可在单据界面手工修改
+  location TEXT NOT NULL DEFAULT '',  -- 明细行“存放位置”：建单时默认带出物资预配置的存放位置，可在单据界面手工修改
+  alloc_no TEXT NOT NULL DEFAULT ''   -- 明细行“分配单号”：出入库 / 盘库页按行录入，可留空（空值存 ''，不用 '-'）
 );
 CREATE TABLE IF NOT EXISTS serial_numbers(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -345,6 +346,7 @@ try { hasAllocCol = db.prepare('PRAGMA table_info(skus)').all().some(c => c.name
 ensureColumn('skus', 'alloc_no', "TEXT NOT NULL DEFAULT '-'");
 if (!hasAllocCol) { try { db.exec("UPDATE skus SET alloc_no='-' WHERE alloc_no IS NULL OR alloc_no=''"); } catch {} }
 ensureColumn('document_lines', 'location', "TEXT NOT NULL DEFAULT ''"); 
+ensureColumn('document_lines', 'alloc_no', "TEXT NOT NULL DEFAULT ''"); 
 
 
 ensureColumn('serial_numbers', 'prev_out_doc_id', 'INTEGER DEFAULT NULL');
@@ -541,6 +543,15 @@ CREATE TABLE IF NOT EXISTS mail_logs(
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mail_logs_day ON mail_logs(day);
+CREATE TABLE IF NOT EXISTS webhook_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  day TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL,
+  msg TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_logs_day ON webhook_logs(day);
 CREATE TABLE IF NOT EXISTS due_reminders(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,
@@ -624,7 +635,7 @@ const uLoanReturnBorrow = db.prepare("UPDATE loans SET status='returned', doc_ou
 const iSku = db.prepare('INSERT INTO skus(sku_code,name,spec,unit,sn_managed,location,category_id,active,remark,created_at) VALUES(?,?,?,?,?,?,?,1,?,?)');
 const SKU_SELECT = `SELECT s.*, c.name AS category_name FROM skus s LEFT JOIN categories c ON c.id=s.category_id`;
 const iDoc = db.prepare('INSERT INTO documents(type,doc_no,party,operator,location,remark,created_at) VALUES(?,?,?,?,?,?,?)');
-const iLine = db.prepare('INSERT INTO document_lines(doc_id,sku_id,sku_code,name,spec,unit,book_qty,actual_qty,qty,sn,remark,location) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)');
+const iLine = db.prepare('INSERT INTO document_lines(doc_id,sku_id,sku_code,name,spec,unit,book_qty,actual_qty,qty,sn,remark,location,alloc_no) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)');
 const iSn = db.prepare('INSERT INTO serial_numbers(sku_id,sn,status,in_doc_id,out_doc_id,in_at,out_at,remark) VALUES(?,?,?,?,?,?,?,?)');
 
 (function migrateMedSku() {
@@ -1228,6 +1239,11 @@ function docLocationFrom(raw, lines, fallback) {
   const ls = [...new Set((lines || []).map(l => l.location).filter(Boolean))];
   return (ls.length ? ls[0] : '') || fallback || '';
 }
+
+function lineAllocNo(it) {
+  const v = it ? it.alloc_no : '';
+  return (v === undefined || v === null) ? '' : String(v).trim().slice(0, 60);
+}
 function parseLines(lines, docType, stock, printMode) {
   if (!Array.isArray(lines) || !lines.length) throw new Error('明细不能为空');
   const results = [];
@@ -1236,6 +1252,7 @@ function parseLines(lines, docType, stock, printMode) {
     const sku = requireSku(Number(it.sku_id));
     const snManaged = !!sku.sn_managed;
     const lineLoc = lineLocation(it, sku);
+    const lineAlloc = lineAllocNo(it);
     const sns = escSnList(docType === 'count' ? it.sns : (Array.isArray(it.sns) ? it.sns : (typeof it.sn === 'string' ? it.sn.split(/[\n\r,;，；]+/) : [])));
     const qtyRaw = parseInt(it.qty, 10);
     if (docType === 'in' || docType === 'out') {
@@ -1259,11 +1276,11 @@ function parseLines(lines, docType, stock, printMode) {
           if (dupInDoc.length) throw new Error(`【${sku.sku_code}】单据内 SN 重复：${dupInDoc.slice(0, 8).join('、')}`);
           sns.forEach(s => seen.add(s));
         }
-        results.push({ sku, snManaged, sns, qty: sns.length, location: lineLoc });
+        results.push({ sku, snManaged, sns, qty: sns.length, location: lineLoc, alloc_no: lineAlloc });
       } else {
         if (!(qtyRaw > 0)) throw new Error(`【${sku.sku_code}】数量必须为正整数`);
         if (!printMode && docType === 'out' && qtyRaw > (stock.get(sku.id) || 0)) throw new Error(`【${sku.sku_code}】库存不足（当前 ${stock.get(sku.id) || 0}）`);
-        results.push({ sku, snManaged, sns: [], qty: qtyRaw, location: lineLoc });
+        results.push({ sku, snManaged, sns: [], qty: qtyRaw, location: lineLoc, alloc_no: lineAlloc });
       }
     }
   }
@@ -1292,7 +1309,7 @@ function createDocCore(body) {
     const docId = Number(ri.lastInsertRowid);
     for (const L of lines) {
       const signed = (type === 'in' ? 1 : -1) * L.qty;
-      iLine.run(docId, L.sku.id, L.sku.sku_code, L.sku.name, L.sku.spec, L.sku.unit, 0, 0, signed, L.sns.join('\n'), '', L.location || '');
+      iLine.run(docId, L.sku.id, L.sku.sku_code, L.sku.name, L.sku.spec, L.sku.unit, 0, 0, signed, L.sns.join('\n'), '', L.location || '', L.alloc_no || '');
       if (L.snManaged) {
         for (const sn of L.sns) {
           if (type === 'in') {
@@ -1334,10 +1351,10 @@ function createDocCore(body) {
         for (const a of added) iSn.run(sku.id, a, 'in', docId, null, now(), null, '盘盈');
       }
       const snText = [...missing.map(s => '亏:' + s), ...added.map(s => '盈:' + s)].join('  ');
-      iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, cur.size, actual, actual - cur.size, snText, it.remark || '', '');
+      iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, cur.size, actual, actual - cur.size, snText, it.remark || '', '', lineAllocNo(it));
     } else {
       const diff = actual - book;
-      iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, book, actual, diff, '', it.remark || '', '');
+      iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, book, actual, diff, '', it.remark || '', '', lineAllocNo(it));
     }
   }
   return sget('SELECT * FROM documents WHERE id=?', docId);
@@ -2144,6 +2161,10 @@ const API_DOC_GROUPS = [
     ['POST', '/api/mail/due/run', '立即执行一次「到期档位提醒」检查', 'admin'],
     ['POST', '/api/mail/resend', '手工补发：按所选类型（remind / due）与归属日立即补发，忽略今天已发 / 未到间隔限制', 'admin'],
     ['GET', '/api/mail/logs', '邮件发送 / 漏发记录（近 N 天概览）'],
+    ['GET', '/api/notify/webhook', '读取钉钉群机器人 Webhook 通知配置（加签密钥以掩码返回）', 'admin'],
+    ['POST', '/api/notify/webhook', '保存钉钉群机器人 Webhook 通知配置（加签密钥传掩码表示不修改）', 'admin'],
+    ['POST', '/api/notify/webhook/test', '发送钉钉群机器人测试消息（示例内容，立即推送）', 'admin'],
+    ['GET', '/api/notify/webhook/logs', '钉钉群机器人 Webhook 推送记录（最近 50 条，倒序）', 'admin'],
     ['GET', '/api/docs-site/index', '使用文档目录树（static/docs/** + 开发机源码 dictionary/*.md）'],
     ['GET', '/api/docs-site/file', '读取单篇文档原文（?p=相对路径；@dev/ 前缀为源码目录文档）'],
     ['GET', '/api/search', '全局搜索（本机各台账 + 在线互联仓库）'],
@@ -3223,7 +3244,11 @@ app.post('/api/export/preview', asy(async (req, res) => {
       const calc = actual;                            
       const change = actual - last;                   
       const rm = (o.remark != null && String(o.remark) !== '') ? String(o.remark) : (base.remark || '');   
-      return { sku_code: base.sku_code, name: base.name, spec: base.spec, unit: base.unit, category: base.category, location: base.location, book_qty: calc, calc_qty: calc, last_qty: last, change_qty: change, actual_qty: actual, diff: actual - calc, remark: rm, alloc_no: base.alloc_no || '-', _sns: [] };
+      
+      const allocNo = (o.alloc_no !== undefined && o.alloc_no !== null)
+        ? String(o.alloc_no).trim().slice(0, 60)
+        : ((base.alloc_no && base.alloc_no !== '-') ? String(base.alloc_no).trim().slice(0, 60) : '-');
+      return { sku_code: base.sku_code, name: base.name, spec: base.spec, unit: base.unit, category: base.category, location: base.location, book_qty: calc, calc_qty: calc, last_qty: last, change_qty: change, actual_qty: actual, diff: actual - calc, remark: rm, alloc_no: allocNo, _sns: [] };
     });
     const dp = dateParts(body.date);
     
@@ -6295,7 +6320,7 @@ function createLoanRecord(b, kind) {
     const docId = Number(ri.lastInsertRowid);
     for (const L of lines) {
       const signed = (isBorrow ? 1 : -1) * L.qty;
-      iLine.run(docId, L.sku.id, L.sku.sku_code, L.sku.name, L.sku.spec, L.sku.unit, 0, 0, signed, L.sns.join('\n'), isBorrow ? '借入' : '借出', L.location || '');
+      iLine.run(docId, L.sku.id, L.sku.sku_code, L.sku.name, L.sku.spec, L.sku.unit, 0, 0, signed, L.sns.join('\n'), isBorrow ? '借入' : '借出', L.location || '', L.alloc_no || '');
       if (L.snManaged) {
         for (const sn of L.sns) {
           if (isBorrow) {
@@ -6366,10 +6391,10 @@ app.post('/api/loans/return', wrap((req, res) => {
             if (!ex) throw new Error(`【${sku.sku_code}】SN ${sn} 当前不是“已借出/已出库”状态，无法还入`);
             db.prepare("UPDATE serial_numbers SET status='in', in_doc_id=?, out_doc_id=NULL, in_at=?, out_at=NULL, remark='还入本库', prev_out_doc_id=out_doc_id, prev_out_at=out_at WHERE id=?").run(docId, now(), ex.id);
           }
-          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, g.sns.length, g.sns.join('\n'), '还入', sku.location || '');
+          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, g.sns.length, g.sns.join('\n'), '还入', sku.location || '', '');
         } else {
           const n = Number(g.qty) || 0; if (!(n > 0)) throw new Error(`【${sku.sku_code}】归还数量必须为正`);
-          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, n, '', '还入', sku.location || '');
+          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, n, '', '还入', sku.location || '', '');
         }
       }
       for (const L of lendRows) uLoanReturnLend.run(docId, day || today(), L.id);
@@ -6401,11 +6426,11 @@ app.post('/api/loans/return', wrap((req, res) => {
             if (!ex) throw new Error(`【${sku.sku_code}】SN ${sn} 当前不在本库（可能已被出库/转借），无法按借入归还`);
             uSnOut.run(docId, now(), '借入归还', ex.id);
           }
-          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, -g.sns.length, g.sns.join('\n'), '借入归还', sku.location || '');
+          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, -g.sns.length, g.sns.join('\n'), '借入归还', sku.location || '', '');
         } else {
           const n = Number(g.qty) || 0; if (!(n > 0)) throw new Error(`【${sku.sku_code}】归还数量必须为正`);
           if (n > (stock.get(g.sku_id) || 0)) throw new Error(`【${sku.sku_code}】库存不足，无法归还他方`);
-          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, -n, '', '借入归还', sku.location || '');
+          iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, -n, '', '借入归还', sku.location || '', '');
         }
       }
       for (const L of borrowRows) uLoanReturnBorrow.run(docId, day || today(), L.id);
@@ -6640,23 +6665,46 @@ function mailDaySummary(n = 14) {
   return out;
 }
 
+
+
+
 async function autoRemind(trigger = 'schedule') {
   const cfg = mailConf();
-  if (!cfg.enable) return { ok: true, skipped: 'mail disabled' };
-  if (!cfg.remind_enable) return { ok: true, skipped: 'auto remind off' };
+  const wcfg = webhookConf();
+  const mailOn = cfg.enable && cfg.remind_enable;
+  const hookOn = wcfg.enable;
+  if (!mailOn && !hookOn) return { ok: true, skipped: cfg.enable ? 'auto remind off' : 'mail disabled' };
   const t = today();
-  if (hasAutoLogToday(t)) return { ok: true, skipped: 'already today' };
-  if (!dueToday()) return { ok: true, skipped: 'not due yet' }; 
-  const made = buildRemindHtml();
-  if (!made) { logMail(t, trigger, 'empty', 0, '当日无临期/逾期提醒项（已检查，无需发送）'); return { ok: true, empty: true }; }
-  try {
-    await sendMailNow(made.title, made.html);
-    logMail(t, trigger, 'sent', made.count, '提醒汇总发送成功');
-    return { ok: true, sent: true, count: made.count };
-  } catch (e) {
-    logMail(t, trigger, 'failed', made.count, '发送失败：' + e.message);
-    throw e;
+  const mailDue = mailOn && !hasAutoLogToday(t) && dueToday();          
+  const hookDue = hookOn && !hasWebhookLogToday(t) && dueWebhookToday(); 
+  if (!mailDue && !hookDue) {
+    const already = (mailOn && hasAutoLogToday(t)) || (hookOn && hasWebhookLogToday(t));
+    return { ok: true, skipped: already ? 'already today' : 'not due yet' }; 
   }
+  const made = buildRemindHtml();
+  if (!made) {
+    if (mailDue) logMail(t, trigger, 'empty', 0, '当日无临期/逾期提醒项（已检查，无需发送）');
+    if (hookDue) logWebhook(trigger, 'empty', '当日无临期/逾期提醒项（已检查，无需推送）');
+    return { ok: true, empty: true };
+  }
+  const out = { ok: true, count: made.count };
+  let mailErr = null;
+  if (mailDue) {
+    try {
+      await sendMailNow(made.title, made.html);
+      logMail(t, trigger, 'sent', made.count, '提醒汇总发送成功');
+      out.sent = true;
+    } catch (e) {
+      logMail(t, trigger, 'failed', made.count, '发送失败：' + e.message);
+      mailErr = e;   
+    }
+  }
+  if (hookDue) {
+    const brief = buildRemindBrief() || { title: made.title, markdown: made.title, plain: made.title, count: made.count };
+    if (await pushWebhookSafe(trigger, brief, '提醒汇总推送')) out.pushed = true;
+  }
+  if (mailErr) throw mailErr;
+  return out;
 }
 
 function dueLeads() {
@@ -6699,40 +6747,65 @@ function buildDueMail(items, baseDay) {
 
 async function processDueNow(trigger = 'schedule') {
   const cfg = mailConf();
-  if (!cfg.enable) return { ok: true, skipped: 'mail disabled' };
-  if (!cfg.due_enable) return { ok: true, skipped: 'due off' };
+  const wcfg = webhookConf();
+  const mailOn = cfg.enable && cfg.due_enable;
+  const hookOn = wcfg.enable;
+  if (!mailOn && !hookOn) return { ok: true, skipped: cfg.enable ? 'due off' : 'mail disabled' };
   const t = today();
   const items = dueNowItems();
   if (!items.length) return { ok: true, empty: true };
-  if (hasDueMailToday(t)) return { ok: true, skipped: 'due mail today exists' };
-  const made = buildDueMail(items, t);
-  try {
-    await sendMailNow(made.subject, made.html);
-    markDueItems(items);
-    logMail(t, 'due', 'sent', items.length, '档位到期提醒发送成功');
-    return { ok: true, sent: true, count: items.length };
-  } catch (e) {
-    logMail(t, 'due', 'failed', items.length, '档位到期提醒失败：' + e.message);
-    throw e;
+  const mailDue = mailOn && !hasDueMailToday(t);
+  const hookDue = hookOn && !hasWebhookDueToday(t);
+  if (!mailDue && !hookDue) return { ok: true, skipped: mailOn ? 'due mail today exists' : 'due webhook today exists' };
+  const out = { ok: true, count: items.length };
+  let mailErr = null, marked = false;
+  if (mailDue) {
+    const made = buildDueMail(items, t);
+    try {
+      await sendMailNow(made.subject, made.html);
+      markDueItems(items); marked = true;
+      logMail(t, 'due', 'sent', items.length, '档位到期提醒发送成功');
+      out.sent = true;
+    } catch (e) {
+      logMail(t, 'due', 'failed', items.length, '档位到期提醒失败：' + e.message);
+      mailErr = e;
+    }
   }
+  if (hookDue) {
+    if (await pushWebhookSafe('due', buildDueBrief(items, t), '档位到期提醒推送')) {
+      out.pushed = true;
+      
+      if (!marked && !mailDue) { try { markDueItems(items); } catch (e) { console.error('写入档位已提醒标记失败：', e.message); } }
+    }
+  }
+  if (mailErr) throw mailErr;
+  return out;
 }
 
+
 function scheduleMailRemind() {
-  const anyActive = () => { const c = mailConf(); return c.enable && (c.remind_enable || c.due_enable); };
+  const anyActive = () => { const c = mailConf(); const w = webhookConf(); return (c.enable && (c.remind_enable || c.due_enable)) || w.enable; };
   const confHour = () => { const h = parseInt(getSetting('mail_remind_hour', '9'), 10); return Number.isInteger(h) && h >= 0 && h <= 23 ? h : 9; };
   const runAt = () => { const n = new Date(); return n.getHours() === confHour() && n.getMinutes() <= 9; };
   setTimeout(() => {
     try {
       if (!anyActive()) return console.log('邮件自动提醒未启用，跳过启动漏发检查');
-      const c = mailConf(); const t = today();
-      if (c.remind_enable) {
-        if (hasAutoLogToday(t)) console.log('周期提醒：今日已有自动发送/检查记录，无需补发');
-        else if (!dueToday()) console.log(`周期提醒：今日未到提醒间隔（${intervalDays()} 天），不发送`);
+      const c = mailConf(); const w = webhookConf(); const t = today();
+      const remindOn = (c.enable && c.remind_enable) || w.enable;
+      const dueOn = (c.enable && c.due_enable) || w.enable;
+      if (remindOn) {
+        const pending = [];
+        if (c.enable && c.remind_enable && !hasAutoLogToday(t) && dueToday()) pending.push('mail');
+        if (w.enable && !hasWebhookLogToday(t) && dueWebhookToday()) pending.push('webhook');
+        if (!pending.length) console.log('周期提醒：今日已有自动发送/检查记录，或未到提醒间隔，无需补发');
         else if (!atOrAfterDailyHour()) console.log('周期提醒：尚未到执行时刻，不补发（等待定时）');
         else autoRemind('boot').catch(e => console.error('周期漏发补发失败：', e.message));
       }
-      if (c.due_enable) {
-        if (hasDueMailToday(t)) console.log('档位提醒：今日已发送过档位到期邮件');
+      if (dueOn) {
+        const pending = [];
+        if (c.enable && c.due_enable && !hasDueMailToday(t)) pending.push('mail');
+        if (w.enable && !hasWebhookDueToday(t)) pending.push('webhook');
+        if (!pending.length) console.log('档位提醒：今日已发送过档位到期提醒');
         else if (!atOrAfterDailyHour()) console.log('档位提醒：尚未到执行时刻，不补发（等待定时）');
         else processDueNow('boot').catch(e => console.error('档位到期漏发补发失败：', e.message));
       }
@@ -6740,10 +6813,20 @@ function scheduleMailRemind() {
   }, 4000);
   setInterval(() => {
     try {
-      const c = mailConf(); if (!c.enable) return;
+      const c = mailConf(); const w = webhookConf();
+      if (!((c.enable && (c.remind_enable || c.due_enable)) || w.enable)) return;
       if (!runAt()) return;
-      if (c.remind_enable && !hasAutoLogToday(today())) autoRemind('schedule').catch(e => console.error('定时周期提醒失败：', e.message));
-      if (c.due_enable && !hasDueMailToday(today())) processDueNow('schedule').catch(e => console.error('定时档位提醒失败：', e.message));
+      const t = today();
+      if ((c.enable && c.remind_enable) || w.enable) {
+        const mailPending = c.enable && c.remind_enable && !hasAutoLogToday(t);
+        const hookPending = w.enable && !hasWebhookLogToday(t);
+        if (mailPending || hookPending) autoRemind('schedule').catch(e => console.error('定时周期提醒失败：', e.message));
+      }
+      if ((c.enable && c.due_enable) || w.enable) {
+        const mailPending = c.enable && c.due_enable && !hasDueMailToday(t);
+        const hookPending = w.enable && !hasWebhookDueToday(t);
+        if (mailPending || hookPending) processDueNow('schedule').catch(e => console.error('定时档位提醒失败：', e.message));
+      }
     } catch {}
   }, 60000);
 }
@@ -6875,6 +6958,246 @@ app.get('/api/mail/logs', wrap((req, res) => {
   const days = Math.min(60, Math.max(7, Number(req.query.days) || 14));
   const logs = sall('SELECT * FROM mail_logs ORDER BY id DESC LIMIT 200');
   ok(res, { logs, days: mailDaySummary(days) });
+}));
+
+
+
+
+
+
+
+function webhookConf() {
+  const g = k => { const v = getSetting(k, ''); return String(v == null ? '' : v).trim(); };
+  return {
+    enable: g('notify_webhook_enable') === '1',
+    url: g('notify_webhook_url'),
+    secret: g('notify_webhook_secret'),
+    keyword: g('notify_webhook_keyword'),
+    msgtype: g('notify_webhook_msgtype').toLowerCase() === 'text' ? 'text' : 'markdown',
+    at_all: g('notify_webhook_at_all') === '1',
+    at_mobiles: g('notify_webhook_at_mobiles'),
+  };
+}
+
+const WEBHOOK_SECRET_MASK = MAIL_PASS_MASK;
+function webhookConfPublic() {
+  const c = webhookConf();
+  const has = !!c.secret;
+  return { enable: c.enable, url: c.url, secret: has ? WEBHOOK_SECRET_MASK : '', secret_set: has, keyword: c.keyword, msgtype: c.msgtype, at_all: c.at_all, at_mobiles: c.at_mobiles };
+}
+
+function webhookMobiles(s) { return [...new Set(String(s || '').split(/[\s,;，；、]+/).map(x => x.trim()).filter(Boolean))]; }
+
+const iWebhookLog = db.prepare('INSERT INTO webhook_logs(day,trigger,status,msg,created_at) VALUES(?,?,?,?,?)');
+function logWebhook(trigger, status, msg) {
+  try { iWebhookLog.run(today(), String(trigger || '').slice(0, 20), String(status || '').slice(0, 20), String(msg || '').slice(0, 500), now()); }
+  catch (e) { console.error('写 webhook_logs 失败：', e.message); }
+}
+function hasWebhookLogToday(day) { return !!sget("SELECT id FROM webhook_logs WHERE day=? AND trigger IN ('schedule','boot') AND status IN ('sent','empty')", String(day || today()).slice(0, 10)); }
+function hasWebhookDueToday(day) { return !!sget("SELECT id FROM webhook_logs WHERE day=? AND trigger='due' AND status IN ('sent','empty')", String(day || today()).slice(0, 10)); }
+function lastWebhookAutoDay() { const r = sget("SELECT MAX(day) AS d FROM webhook_logs WHERE trigger IN ('schedule','boot') AND status IN ('sent','empty')"); return r && r.d ? String(r.d).slice(0, 10) : ''; }
+
+function dueWebhookToday() { const l = lastWebhookAutoDay(); if (!l) return true; const gap = daysBetween(l, today()); return gap === null || gap >= intervalDays(); }
+
+async function sendWebhookNow(title, mdText, plainText) {
+  const cfg = webhookConf();
+  if (!cfg.url) throw new Error('钉钉群机器人 Webhook 地址未配置（系统设置 → 钉钉通知）');
+  if (!/^https?:\/\//i.test(cfg.url)) throw new Error('钉钉群机器人 Webhook 地址不合法：需以 http:// 或 https:// 开头');
+  const type = cfg.msgtype === 'text' ? 'text' : 'markdown';
+  const kw = cfg.keyword;
+  const atAll = !!cfg.at_all;
+  const mobiles = webhookMobiles(cfg.at_mobiles);
+  const rawTitle = String(title == null ? '' : title).trim() || '仓库管理通知';
+  let text = String((type === 'text' ? (plainText != null ? plainText : mdText) : (mdText != null ? mdText : plainText)) || '');
+  if (!text.trim()) text = rawTitle;
+  
+  const atParts = [];
+  for (const m of mobiles) if (!text.includes('@' + m)) atParts.push('@' + m);
+  if (atAll && !text.includes('@所有人')) atParts.push('@所有人');
+  if (atParts.length) text = text.replace(/\s+$/, '') + (type === 'markdown' ? '\n\n' : '\n') + atParts.join(' ');
+  
+  if (kw && !text.includes(kw)) text = (type === 'markdown' ? '**' + kw + '**\n' : '【' + kw + '】\n') + text;
+  let mdTitle = rawTitle;
+  if (kw && !mdTitle.includes(kw)) mdTitle = '【' + kw + '】' + mdTitle;
+  const body = type === 'text'
+    ? { msgtype: 'text', text: { content: text } }
+    : { msgtype: 'markdown', markdown: { title: mdTitle.slice(0, 120), text } };
+  if (atAll || mobiles.length) body.at = { isAtAll: atAll, atMobiles: mobiles };
+  
+  let url = cfg.url;
+  if (cfg.secret) {
+    const ts = String(Date.now());
+    const sign = encodeURIComponent(crypto.createHmac('sha256', cfg.secret).update(ts + '\n' + cfg.secret, 'utf8').digest('base64'));
+    url += (url.includes('?') ? '&' : '?') + 'timestamp=' + ts + '&sign=' + sign;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);   
+  let raw = '', json = null;
+  try {
+    const resp = await fetch(url, { method: 'POST', signal: ctrl.signal, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify(body) });
+    raw = await resp.text();
+    try { json = JSON.parse(raw); } catch { json = null; }
+  } catch (e) {
+    const m = String((e && e.message) || e || '');
+    if ((e && e.name === 'AbortError') || /abort|timeout|timed out/i.test(m)) throw new Error('推送钉钉群机器人超时（10 秒），请检查服务器外网连通性 / Webhook 地址');
+    throw new Error('推送钉钉群机器人失败：' + m);
+  } finally { clearTimeout(timer); }
+  if (!json) throw new Error('钉钉群机器人返回内容不是有效 JSON：' + String(raw || '').slice(0, 200));
+  const code = String(json.errcode);
+  if (code === '0') return json;   
+  const emsg = json.errmsg === undefined || json.errmsg === null ? '' : String(json.errmsg);
+  const hint = code === '310000' ? '（可能是自定义关键词/加签/timestamp/IP 白名单校验未通过）' : '';
+  throw new Error(`钉钉群机器人返回错误：errcode=${code}${emsg ? '，errmsg=' + emsg : ''}${hint}`);
+}
+
+
+async function pushWebhookSafe(trigger, brief, label) {
+  const name = label || 'Webhook 推送';
+  try {
+    await sendWebhookNow(brief.title, brief.markdown, brief.plain);
+    logWebhook(trigger, 'sent', name + '成功（' + (brief.count || 0) + ' 项）');
+    return true;
+  } catch (e) {
+    logWebhook(trigger, 'failed', name + '失败：' + e.message);
+    console.error('钉钉群机器人' + name + '失败：', e.message);
+    return false;
+  }
+}
+
+
+
+
+
+
+function mdCtx(extra) {
+  const st = getSetting('instance_name', '') || '仓库管理';
+  const n = now();
+  return Object.assign({
+    '实例名': st, '单位': getSetting('company', '') || st, '日期': n.slice(0, 10), '时间': n.slice(11, 16),
+    '类型': '', '数量': '0', '统计': '', '明细': '',
+    '系统名': String(EDITION.mail_footer || '轻量仓库管理 ThingsManager'), '版本': 'V' + APP_VERSION, '面板地址': panelUrl(),
+  }, extra || {});
+}
+
+function mailRenderMd(tpl, ctx) {
+  return String(tpl == null ? '' : tpl)
+    .replace(/\{(实例名|单位|日期|时间|类型|数量|统计|明细|系统名|版本|面板地址)\}/g, (m, k) => (k in ctx ? ctx[k] : m));
+}
+
+function mdKeepBr(t) { return String(t || '').replace(/([^\n])\n/g, '$1  \n'); }
+
+function mdToPlain(md) {
+  return String(md || '')
+    .replace(/^#{1,6}\s*/gm, '')
+    .replace(/\*\*(.+?)\*\*/g, '$1')
+    .replace(/^>\s?/gm, '')
+    .replace(/^---\s*$/gm, '————————')
+    .trim();
+}
+
+function mailComposeMd(o) {
+  const T = o.tpl || mailTplAll();
+  const groups = (o.groups || []).filter(g => g && g.count > 0);
+  const detailMd = groups.map(g => g.md || '').filter(Boolean).join('\n\n');
+  const statsMd = groups.map(g => `${g.title}：**${g.count}** 项`).join('　｜　');
+  const itemCount = o.itemCount === undefined ? groups.reduce((a, g) => a + g.count, 0) : o.itemCount;
+  const ctx = mdCtx(Object.assign({ '类型': o.kindLabel || '', '数量': String(itemCount), '统计': statsMd, '明细': detailMd }, o.ctxExtra || {}));
+  const inst = getSetting('instance_name', '') || '仓库管理';
+  const co = getSetting('company', '') || '';
+  const tplSrc = String(T.intro) + String(T.outro);
+  const tplHasDetail = /\{明细\}/.test(tplSrc);
+  const tplHasStats = /\{统计\}/.test(tplSrc);
+  const parts = [
+    `### ${o.kindLabel || ''} · ${inst}`,
+    `> 管理单位：${co || '—'}　｜　生成时间：${now()}　｜　条目合计：**${itemCount}** 项`,
+  ];
+  const intro = mailRenderMd(T.intro, ctx).trim();
+  if (intro) parts.push('', mdKeepBr(intro));
+  if (statsMd && !tplHasStats) parts.push('', statsMd);
+  if (detailMd && !tplHasDetail) parts.push('', detailMd);
+  const outro = mailRenderMd(T.outro, ctx).trim();
+  if (outro) parts.push('', mdKeepBr(outro));
+  const sign = mailRenderMd(T.sign, ctx).trim();
+  if (sign) parts.push('', mdKeepBr(sign));
+  parts.push('', '---', `本消息由「${inst}」仓库管理系统（${String(EDITION.mail_footer || '轻量仓库管理 ThingsManager')} ${APP_VERSION}）于 ${now()} 自动生成${o.note ? '；' + o.note : ''}。`, `管理面板：${panelUrl()}`);
+  const markdown = parts.join('\n');
+  const title = mailRenderMd(T.title, ctx).replace(/\s+/g, ' ').trim().slice(0, 120) || '仓库管理通知';
+  return { markdown, title, count: itemCount };
+}
+
+function buildRemindBrief(baseDay) {
+  const t = validYmd(baseDay) || today();
+  const groups = [];
+  const add = (title, rows, line) => { if (rows.length) groups.push({ title, count: rows.length, md: `**${title}（${rows.length}）**\n` + rows.map(r => '- ' + line(r)).join('\n') }); };
+  const insA = sall("SELECT * FROM instruments WHERE status='active'");
+  add('计量器具·三个月内临期', expiringSoon(insA, r => r.expire_date, 90, t), r => `${r.name}（${r.serial_no || '—'}）· 有效期至 ${r.expire} · ${r.days_left} 天后到期`);
+  add('计量器具·已过期', alreadyExpired(insA, r => r.expire_date, t), r => `${r.name}（${r.serial_no || '—'}）· 有效期至 ${r.expire} · 已过期`);
+  const meds = sall('SELECT * FROM medicines WHERE active=1');
+  add('药品·三个月内临期', expiringSoon(meds, r => r.expire_date, 90, t), r => `${r.name}（${r.code || '—'}）· 有效期至 ${r.expire} · ${r.days_left} 天后到期`);
+  add('药品·已过期', alreadyExpired(meds, r => r.expire_date, t), r => `${r.name}（${r.code || '—'}）· 有效期至 ${r.expire} · 已过期`);
+  const over = sall("SELECT * FROM loans WHERE status='out' AND due_date!='' AND due_date < ?", t);
+  add('物资借用·已超应还日期', over.map(o => ({ ...o, days_left: daysBetween(o.due_date, t) })), r => `${r.kind === 'borrow' ? '【借入】' : '【借出】'}${r.name}（${r.sku_code || '—'}）· 应还 ${r.due_date} · 超期 ${r.days_left} 天`);
+  if (!groups.length) return null;
+  const made = mailComposeMd({ kindLabel: '临期 / 逾期提醒汇总', groups, note: '统计日期 ' + t });
+  return { title: made.title, markdown: made.markdown, plain: mdToPlain(made.markdown), count: made.count };
+}
+function buildDueBrief(items, baseDay) {
+  const day = validYmd(baseDay) || today();
+  const kindL = { instr: '计量器具', med: '药品' };
+  const lines = items.map(it => `${kindL[it.kind] || it.kind}｜${it.name}（${it.code || '—'}）· 到期 ${it.expire} · 剩余 ${it.remain} 天 · 提前 ${it.lead} 天档位`);
+  const groups = [{ title: '到期待办（按提前档位）', count: items.length, md: `**到期待办（${items.length} 项）**\n` + lines.map(l => '- ' + l).join('\n') }];
+  const made = mailComposeMd({ kindLabel: '到期待办提醒', groups, itemCount: items.length, note: '同一器具 / 药品的每个提前档位只提醒一次；统计日期 ' + day });
+  return { title: made.title, markdown: made.markdown, plain: mdToPlain(made.markdown), count: made.count };
+}
+
+function webhookSampleBrief() {
+  const groups = [
+    { title: '计量器具·三个月内临期', count: 2, md: '**计量器具·三个月内临期（2）**\n- 示例压力表（SY-0001）· 有效期至 2026-01-15 · 20 天后到期\n- 示例电子秤（SY-0002）· 有效期至 2026-02-01 · 37 天后到期' },
+    { title: '药品·三个月内临期', count: 1, md: '**药品·三个月内临期（1）**\n- 示例试剂（YP-0001）· 有效期至 2026-01-30 · 35 天后到期' },
+  ];
+  const made = mailComposeMd({ kindLabel: '钉钉群机器人测试消息（示例）', groups, note: '以上为示例数据，不代表真实台账' });
+  return { title: made.title, markdown: made.markdown, plain: mdToPlain(made.markdown), count: made.count };
+}
+
+app.get('/api/notify/webhook', wrap((req, res) => ok(res, webhookConfPublic())));
+app.post('/api/notify/webhook', wrap((req, res) => {
+  if (!needAdmin(req, res)) return;
+  const b = req.body || {};
+  const flag = v => (v === true || v === 1 || v === '1' || v === 'true' || v === 'on') ? '1' : '0';
+  
+  const hasUrl = b.url !== undefined && b.url !== null;
+  const urlVal = hasUrl ? String(b.url).trim() : '';
+  if (hasUrl && urlVal && !/^https?:\/\//i.test(urlVal)) throw new Error('钉钉 Webhook 地址不合法：需以 http:// 或 https:// 开头');
+  if (b.enable !== undefined && b.enable !== null) setSetting('notify_webhook_enable', flag(b.enable));
+  if (b.at_all !== undefined && b.at_all !== null) setSetting('notify_webhook_at_all', flag(b.at_all));
+  if (hasUrl) setSetting('notify_webhook_url', urlVal);
+  if (b.secret !== undefined && b.secret !== null) {
+    const s = String(b.secret).trim();
+    if (s !== WEBHOOK_SECRET_MASK) setSetting('notify_webhook_secret', s);   
+  }
+  if (b.keyword !== undefined && b.keyword !== null) setSetting('notify_webhook_keyword', String(b.keyword).trim());
+  if (b.at_mobiles !== undefined && b.at_mobiles !== null) setSetting('notify_webhook_at_mobiles', String(b.at_mobiles).trim());
+  if (b.msgtype !== undefined && b.msgtype !== null) {
+    const mt = String(b.msgtype).trim().toLowerCase();
+    setSetting('notify_webhook_msgtype', mt === 'text' ? 'text' : 'markdown');   
+  }
+  ok(res, {});
+}));
+app.post('/api/notify/webhook/test', asy(async (req, res) => {
+  if (!needAdmin(req, res)) return;
+  const s = webhookSampleBrief();
+  try {
+    await sendWebhookNow(s.title, s.markdown, s.plain);
+    logWebhook('test', 'sent', '钉钉群机器人测试消息发送成功');
+    ok(res, { errcode: 0 });
+  } catch (e) {
+    logWebhook('test', 'failed', '钉钉群机器人测试消息发送失败：' + e.message);
+    throw e;
+  }
+}));
+app.get('/api/notify/webhook/logs', wrap((req, res) => {
+  const logs = sall('SELECT id, day, trigger, status, msg, created_at FROM webhook_logs ORDER BY id DESC LIMIT 50');
+  ok(res, { logs });
 }));
 
 

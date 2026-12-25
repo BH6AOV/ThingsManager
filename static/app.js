@@ -1778,7 +1778,7 @@ function skuModal(id, after) {
           
           io.type = 'in';
           io.party = ''; io.operator = state.settings.default_operator || ''; io.location = ''; io.remark = '';
-          io.lines = [{ sku_id: saved.id, qty: String(initQtyVal), snText: '', sel: [], skuQ: '', location: saved.location || location || '' }];
+          io.lines = [{ sku_id: saved.id, qty: String(initQtyVal), snText: '', sel: [], skuQ: '', location: saved.location || location || '', alloc_no: '' }];
           activeDraft = null;
           show('io', undefined, { force: true });
           toast(`已新建物资，入库数量 ${initQtyVal} 已带出；请在入库单界面核对后点「保存单据」`);
@@ -2097,7 +2097,7 @@ const io = { type: 'in', party: '', operator: '', location: '', remark: '', date
 function openDoc(type, skuId) {
   io.type = type;
   io.lines = [];
-  if (skuId) { const s = state.skus.find(x => x.id === Number(skuId)); if (s) io.lines.push({ sku_id: s.id, qty: '', snText: '', sel: [], skuQ: '', location: s.location || '' }); }
+  if (skuId) { const s = state.skus.find(x => x.id === Number(skuId)); if (s) io.lines.push({ sku_id: s.id, qty: '', snText: '', sel: [], skuQ: '', location: s.location || '', alloc_no: '' }); }
   io.party = ''; io.remark = ''; io.location = '';
   io.operator = state.settings.default_operator || '';
   io.flow = false; io.peerId = null;
@@ -2137,7 +2137,7 @@ async function renderIo(v, param) {
         io.party = p.party || ''; io.remark = p.remark || ''; io.location = p.location || ''; io.operator = p.operator || '';
         io.date = p.date || '';
         io.flow = !!p.flow; io.peerId = p.peer_id != null ? Number(p.peer_id) : null;
-        io.lines = Array.isArray(p.lines) ? p.lines.map(l => ({ sku_id: l.sku_id != null ? Number(l.sku_id) : '', qty: l.qty != null ? String(l.qty) : '', snText: l.snText || '', sel: Array.isArray(l.sel) ? l.sel.map(String) : [], skuQ: '', location: l.location || '' })) : [];
+        io.lines = Array.isArray(p.lines) ? p.lines.map(l => ({ sku_id: l.sku_id != null ? Number(l.sku_id) : '', qty: l.qty != null ? String(l.qty) : '', snText: l.snText || '', sel: Array.isArray(l.sel) ? l.sel.map(String) : [], skuQ: '', location: l.location || '', alloc_no: l.alloc_no != null ? String(l.alloc_no) : '' })) : [];
         activeDraft = { id: d.id, kind: 'io', title: d.title || '' };
       }
     } catch {}
@@ -2193,7 +2193,7 @@ async function renderIo(v, param) {
   $('#io-op', v).oninput = e => io.operator = e.target.value;
   
   $('#io-rmk', v).oninput = e => io.remark = e.target.value;
-  $('#io-addline', v).onclick = () => { io.lines.push({ sku_id: '', qty: '', snText: '', sel: [], skuQ: '', location: '' }); ioPaintLines(v, data); };
+  $('#io-addline', v).onclick = () => { io.lines.push({ sku_id: '', qty: '', snText: '', sel: [], skuQ: '', location: '', alloc_no: '' }); ioPaintLines(v, data); };
   $('#io-import-qr', v).onclick = qrImportFlow;
   $('#io-import-xlsx', v).onclick = () => withBusy($('#io-import-xlsx', v), '⬆ 正在打开…', xlsxImportFlow);
   $('#io-clear', v).onclick = () => { io.lines = []; ioPaintLines(v, data); };
@@ -2209,7 +2209,7 @@ async function saveIoDraft() {
   if (!nLines && !io.party && !io.remark && !io.location) return toast('当前单据内容为空，无需暂存', 'err');
   const existed = activeDraft && activeDraft.kind === 'io';
   const title = `${TYPE_META[io.type].t}单${io.party ? ' · ' + io.party : ''} · ${nLines} 行明细`;
-  const payload = { type: io.type, date: io.date || '', party: io.party, operator: io.operator, location: io.location, remark: io.remark, flow: !!io.flow, peer_id: io.peerId, lines: io.lines.map(l => ({ sku_id: l.sku_id != null ? Number(l.sku_id) : '', qty: l.qty != null ? String(l.qty) : '', snText: l.snText || '', sel: Array.isArray(l.sel) ? l.sel.map(String) : [], location: l.location || '' })) };
+  const payload = { type: io.type, date: io.date || '', party: io.party, operator: io.operator, location: io.location, remark: io.remark, flow: !!io.flow, peer_id: io.peerId, lines: io.lines.map(l => ({ sku_id: l.sku_id != null ? Number(l.sku_id) : '', qty: l.qty != null ? String(l.qty) : '', snText: l.snText || '', sel: Array.isArray(l.sel) ? l.sel.map(String) : [], location: l.location || '', alloc_no: l.alloc_no != null ? String(l.alloc_no) : '' })) };
   try {
     const hide = loadingBox('暂存中…');
     let r; try { r = await api('/api/drafts', { method: 'POST', body: JSON.stringify({ id: existed ? activeDraft.id : null, kind: 'io', type: io.type, title, payload }) }); } finally { hide(); }
@@ -2287,6 +2287,7 @@ function ioPaintLines(v, data) {
             <div data-f="snlist" style="max-height:150px;overflow:auto;display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div></div>`
         : `<div style="width:170px"><span class="lab">数量</span><input class="input num" data-f="qty" type="number" min="1" value="${esc(l.qty)}" placeholder="0"></div>`}
         <div style="width:190px"><span class="lab">存放位置</span><input class="input" data-f="loc" list="io-loc-list" value="${esc(l.location || '')}" placeholder="自动带出物资库位"></div>
+        <div style="width:150px"><span class="lab">分配单号</span><input class="input mono" data-f="alloc_no" value="${esc(l.alloc_no || '')}" placeholder="可留空" maxlength="60"></div>
         <button class="btn ghost" data-act="del" style="margin-top:16px">✕</button>
       </div>
     </div>`; }).join('') : `<div class="empty"><div class="big">🛒</div>暂无明细行，点击上方「＋ 添加明细行」开始</div>`;
@@ -2316,6 +2317,8 @@ function ioPaintLines(v, data) {
     });
     const locEl = rowEl.querySelector('[data-f=loc]');
     if (locEl) locEl.oninput = e => l.location = e.target.value;
+    const allocEl = rowEl.querySelector('[data-f=alloc_no]');
+    if (allocEl) allocEl.oninput = e => l.alloc_no = e.target.value;
     const qtyEl = rowEl.querySelector('[data-f=qty]');
     if (qtyEl) qtyEl.oninput = e => l.qty = e.target.value;
     const snText = rowEl.querySelector('[data-f=sntext]');
@@ -2412,11 +2415,12 @@ function ioCollect() {
     const s = skuById(l.sku_id) || state.skus.find(x => x.id === Number(l.sku_id));
     if (!s) return null;
     const lineLoc = String(l.location || '').trim();   
+    const lineAlloc = String(l.alloc_no || '').trim();  
     if (s.sn_managed) {
       let sns = io.type === 'in' ? (l.snText || '').split(/[\s,;，；]+/).map(x => x.trim()).filter(Boolean) : l.sel;
-      return { sku_id: s.id, sns, location: lineLoc };
+      return { sku_id: s.id, sns, location: lineLoc, alloc_no: lineAlloc };
     }
-    return { sku_id: s.id, qty: Number(l.qty) || 0, location: lineLoc };
+    return { sku_id: s.id, qty: Number(l.qty) || 0, location: lineLoc, alloc_no: lineAlloc };
   }).filter(Boolean);
   
   
@@ -3358,7 +3362,7 @@ async function renderCount(v, param) {
   const instFree = () => countScope.inst ? insts.map(i => ({
     uid: 'i' + i.id, sys: false, sn: false, inst: true, cur: 1,
     category: '计量器具', code: i.serial_no || '', name: i.name || '', model: i.spec || '', loc: i.location || '', unit: '台',
-    last: '1', change: '0', calc: '1', actual: '1',
+    last: '1', change: '0', calc: '1', actual: '1', alloc_no: '',
     remark: ['计量器具', i.expire_date ? '有效期至 ' + i.expire_date : '', i.status === 'sealed' ? '已封存' : ''].filter(Boolean).join(' · '),
   })) : [];
   
@@ -3382,8 +3386,9 @@ async function renderCount(v, param) {
   const mkSys = r => ({
     uid: 's' + r.sku_id, sys: true, sku_id: r.sku_id, sn: !!r.sn_managed, cur: Number(r.calc) || 0,
     category: r.category || '', code: r.sku_code, name: r.name, model: r.spec || '', loc: r.location || '', unit: r.unit || '',
+    alloc_no: (r.alloc_no && r.alloc_no !== '-') ? String(r.alloc_no) : '',   
     last: String(r.last), change: String(Number(r.calc) - Number(r.last)), calc: String(r.calc), actual: String(r.actual), remark: r.remark || '',
-    _base: { code: String(r.sku_code == null ? '' : r.sku_code), category: r.category || '', name: String(r.name == null ? '' : r.name), model: r.spec || '', loc: r.location || '', unit: r.unit || '', last: String(r.last), actual: String(r.actual), remark: r.remark || '' },
+    _base: { code: String(r.sku_code == null ? '' : r.sku_code), category: r.category || '', name: String(r.name == null ? '' : r.name), model: r.spec || '', loc: r.location || '', unit: r.unit || '', alloc_no: (r.alloc_no && r.alloc_no !== '-') ? String(r.alloc_no) : '', last: String(r.last), actual: String(r.actual), remark: r.remark || '' },
   });
   const savedRows = draft && Array.isArray(meta.rows) ? meta.rows.map(r => ({ ...r, sku_id: r.sku_id != null ? Number(r.sku_id) : null, cur: Number(r.cur) || 0, last: String(r.last == null ? '0' : r.last), change: String(r.change == null ? '0' : r.change), calc: String(r.calc == null ? '0' : r.calc), actual: String(r.actual == null ? '' : r.actual) })) : [];
   const list = draft ? savedRows.filter(r => r.sys !== false) : base.map(mkSys);
@@ -3435,8 +3440,8 @@ async function renderCount(v, param) {
   </div></div>
   <div class="card"><div class="card-head"><h3>盘点明细（可手工录入/修正）</h3><span class="tag" id="ct-tot"></span></div>
   <div class="tbl-wrap" style="overflow:auto">
-  <table class="tbl" style="min-width:1180px"><thead><tr>
-    <th style="width:64px" title="直接改这里的数字，即可把该行挪到指定位置">序号</th><th style="width:120px">物资编码</th><th style="width:120px">物资类别</th><th style="width:150px">物资名称</th><th style="width:130px">物资型号</th><th style="width:120px">存放位置</th><th style="width:70px">单位</th>
+  <table class="tbl" style="min-width:1310px"><thead><tr>
+    <th style="width:64px" title="直接改这里的数字，即可把该行挪到指定位置">序号</th><th style="width:120px">物资编码</th><th style="width:130px">分配单号</th><th style="width:120px">物资类别</th><th style="width:150px">物资名称</th><th style="width:130px">物资型号</th><th style="width:120px">存放位置</th><th style="width:70px">单位</th>
     <th style="width:90px" class="num">上次盘点数量</th><th style="width:90px" class="num">本次数量变化</th><th style="width:90px" class="num">本次计算数量</th><th style="width:90px" class="num">实物盘点数量</th><th style="width:140px">备注</th><th style="width:80px"></th>
   </tr></thead><tbody id="ct-body"></tbody></table></div></div>`;
   const tbody = $('#ct-body', v);
@@ -3472,6 +3477,7 @@ async function renderCount(v, param) {
     tbody.innerHTML = show.map(({ kind, r }, i) => `<tr class="${dirty(r) ? 'row-dirty' : ''}" data-k="${kind}" data-uid="${esc(r.uid)}">
       <td><input class="input num" type="number" data-seq="${i + 1}" value="${i + 1}" min="1" max="${show.length}" style="width:56px" title="改这个数字＝把该行挪到第 N 行"></td>
       <td><input class="input mono" data-c="code" value="${esc(r.code)}"></td>
+      <td><input class="input mono" data-c="alloc_no" value="${esc(r.alloc_no || '')}" placeholder="可留空" maxlength="60"></td>
       <td>${catSel(r.category)}</td>
       <td><input class="input" data-c="name" value="${esc(r.name)}"></td>
       <td><input class="input" data-c="model" value="${esc(r.model)}" placeholder="型号"></td>
@@ -3562,7 +3568,7 @@ async function renderCount(v, param) {
   const dirty = r => {
     if (!r.sys) return true;
     const b = r._base || {};
-    return ['last', 'actual', 'remark', 'code', 'name', 'model', 'loc', 'unit', 'category']
+    return ['last', 'actual', 'remark', 'code', 'name', 'model', 'loc', 'unit', 'category', 'alloc_no']
       .some(k => String(r[k] == null ? '' : r[k]) !== String(b[k] == null ? '' : b[k]));
   };
   const markRow = tr => { const r = findRow(tr.dataset.uid); if (r) tr.classList.toggle('row-dirty', dirty(r)); };
@@ -3608,7 +3614,7 @@ async function renderCount(v, param) {
   scopeChk('#ct-med', 'med'); scopeChk('#ct-inst', 'inst'); scopeChk('#ct-off', 'off');
   $('#ct-reload', v).onclick = () => reload(true);
   let frSeq = free.reduce((m, r) => { const mm = /^f(\d+)$/.exec(r.uid || ''); return mm ? Math.max(m, Number(mm[1])) : m; }, 0);
-  $('#ct-addrow', v).onclick = () => { free.push({ uid: 'f' + (++frSeq), sys: false, sn: false, cur: 0, category: '', code: '', name: '', model: '', loc: '', unit: '', last: '0', change: '0', calc: '0', actual: '', remark: '' }); paint(); };
+  $('#ct-addrow', v).onclick = () => { free.push({ uid: 'f' + (++frSeq), sys: false, sn: false, cur: 0, category: '', code: '', name: '', model: '', loc: '', unit: '', alloc_no: '', last: '0', change: '0', calc: '0', actual: '', remark: '' }); paint(); };
   $('#ct-draft', v).onclick = () => {
     const rows = [...list.map(r => ({ ...r })), ...free.map(r => ({ ...r }))];
     const existed = activeDraft && activeDraft.kind === 'count';
@@ -3650,8 +3656,8 @@ async function renderCount(v, param) {
   };
   $('#ct-export', v).onclick = async () => {
     const sysRows = list.filter(r => r.sku_id != null);
-    const rowsOv = sysRows.map(r => ({ sku_id: r.sku_id, last_qty: numOf(r.last), change_qty: numOf(r.change), calc_qty: numOf(r.calc), actual_qty: numOf(r.actual), remark: r.remark || '' }));
-    const freeOv = free.map(r => ({ category: r.category, code: r.code, name: r.name, model: r.model, loc: r.loc, unit: r.unit, last: r.last, change: r.change, calc: r.calc, actual: r.actual, remark: r.remark }));
+    const rowsOv = sysRows.map(r => ({ sku_id: r.sku_id, last_qty: numOf(r.last), change_qty: numOf(r.change), calc_qty: numOf(r.calc), actual_qty: numOf(r.actual), remark: r.remark || '', alloc_no: String(r.alloc_no || '').trim() }));
+    const freeOv = free.map(r => ({ category: r.category, code: r.code, name: r.name, model: r.model, loc: r.loc, unit: r.unit, last: r.last, change: r.change, calc: r.calc, actual: r.actual, remark: r.remark, alloc_no: String(r.alloc_no || '').trim() }));
     const date = $('#ct-date', v).value || today();
     const bodyPayload = { type: 'count', company: $('#ct-co', v).value.trim(), date, operator: $('#ct-op', v).value.trim(), sku_ids: sysRows.map(r => r.sku_id), rows: rowsOv, free_rows: freeOv };
     try {
@@ -3663,7 +3669,7 @@ async function renderCount(v, param) {
     const sysRows = list.filter(r => r.sku_id != null);
     const bad = sysRows.find(r => r.sn && numOf(r.actual) !== r.cur);
     if (bad) return toast(`【${bad.code}】为 SN 物资，数量须等于在库SN数(${bad.cur})，不一致请单独用 SN 核对盘点`, 'err');
-    const items = sysRows.map(r => ({ sku_id: r.sku_id, actual_qty: numOf(r.actual), remark: r.remark || '' }));
+    const items = sysRows.map(r => ({ sku_id: r.sku_id, actual_qty: numOf(r.actual), remark: r.remark || '', alloc_no: String(r.alloc_no || '').trim() }));
     if (free.length) toast('提示：手工新增行仅随表导出，不参与库存校正', 'info');
     try {
       const hide = loadingBox('正在提交盘点…');
@@ -3877,6 +3883,7 @@ async function viewDoc(id) {
   const d = await api('/api/docs/' + id);
   const lines = d.lines;
   const isCount = d.doc.type === 'count';
+  const dlCols = 'grid-template-columns:110px 1fr 70px 60px 60px 110px 110px 190px';   
   modal({
     cls: 'xwide',
     title: `${TYPE_META[d.doc.type].t}单 · ${d.doc.doc_no}`,
@@ -3884,14 +3891,14 @@ async function viewDoc(id) {
       <dt>往来单位</dt><dd>${esc(d.doc.party || '—')}</dd><dt>经办人</dt><dd>${esc(d.doc.operator || '—')}</dd>
       <dt>时间</dt><dd>${fmtDT(d.doc.created_at)}</dd>
       <dt>备注</dt><dd>${esc(d.doc.remark || '—')}</dd></dl>
-      <div class="doc-line head">
-        <span>物资编码</span><span>名称 / 型号</span><span>${isCount ? '本次计算' : '数量'}</span><span>${isCount ? '实物盘点' : 'SN'}</span><span>${isCount ? '差异' : ''}</span><span>存放位置</span><span>备注</span>
+      <div class="doc-line head" style="${dlCols}">
+        <span>物资编码</span><span>名称 / 型号</span><span>${isCount ? '本次计算' : '数量'}</span><span>${isCount ? '实物盘点' : 'SN'}</span><span>${isCount ? '差异' : ''}</span><span>存放位置</span><span>分配单号</span><span>备注</span>
       </div>
-      ${lines.map(l => `<div class="doc-line">
+      ${lines.map(l => `<div class="doc-line" style="${dlCols}">
         <span class="mono">${esc(l.sku_code)}</span><span>${esc(l.name)} <span class="muted">${esc(l.spec || '')}</span></span>
         <span>${isCount ? l.book_qty : Math.abs(l.qty)}</span>
         <span>${isCount ? l.actual_qty : (l.sn ? `<span class="sn-cell">${esc(l.sn)}</span>` : '—')}</span>
-        <span>${isCount ? (l.actual_qty - l.book_qty) : ''}</span><span>${esc(l.location_display || '—')}</span><span class="muted">${esc(l.remark || '')}</span>
+        <span>${isCount ? (l.actual_qty - l.book_qty) : ''}</span><span>${esc(l.location_display || '—')}</span><span class="mono muted">${l.alloc_no ? esc(l.alloc_no) : '—'}</span><span class="muted">${esc(l.remark || '')}</span>
       </div>`).join('')}`,
     foot: `<button class="btn" data-c>关闭</button>
       <button class="btn primary" id="vd-open">打开单据详情界面 ›</button>
@@ -3927,6 +3934,7 @@ async function renderDocDetail(v, param) {
   const doc = d.doc, lines = d.lines || [];
   const isCount = doc.type === 'count';
   const tName = (TYPE_META[doc.type] && TYPE_META[doc.type].t) || '';
+  const dlCols = 'grid-template-columns:110px 1fr 70px 60px 60px 110px 110px 190px';   
   v.innerHTML = `
   <div class="toolbar">
     <button class="btn" id="dd-back">← 返回</button>
@@ -3947,14 +3955,14 @@ async function renderDocDetail(v, param) {
       <dt>时间</dt><dd>${fmtDT(doc.created_at)}</dd>
       <dt>备注</dt><dd>${esc(doc.remark || '—')}</dd>
     </dl>
-    <div class="doc-line head">
-      <span>物资编码</span><span>名称 / 型号</span><span>${isCount ? '本次计算' : '数量'}</span><span>${isCount ? '实物盘点' : 'SN'}</span><span>${isCount ? '差异' : ''}</span><span>存放位置</span><span>备注</span>
+    <div class="doc-line head" style="${dlCols}">
+      <span>物资编码</span><span>名称 / 型号</span><span>${isCount ? '本次计算' : '数量'}</span><span>${isCount ? '实物盘点' : 'SN'}</span><span>${isCount ? '差异' : ''}</span><span>存放位置</span><span>分配单号</span><span>备注</span>
     </div>
-    ${lines.map(l => `<div class="doc-line">
+    ${lines.map(l => `<div class="doc-line" style="${dlCols}">
       <span class="mono">${esc(l.sku_code)}</span><span>${esc(l.name)} <span class="muted">${esc(l.spec || '')}</span></span>
       <span>${isCount ? l.book_qty : Math.abs(l.qty)}</span>
       <span>${isCount ? l.actual_qty : (l.sn ? `<span class="sn-cell">${esc(l.sn)}</span>` : '—')}</span>
-      <span>${isCount ? (l.actual_qty - l.book_qty) : ''}</span><span>${esc(l.location_display || '—')}</span><span class="muted">${esc(l.remark || '')}</span>
+      <span>${isCount ? (l.actual_qty - l.book_qty) : ''}</span><span>${esc(l.location_display || '—')}</span><span class="mono muted">${l.alloc_no ? esc(l.alloc_no) : '—'}</span><span class="muted">${esc(l.remark || '')}</span>
     </div>`).join('')}
     <div class="hint" style="margin-top:10px">提示：系统里任何显示该单号的地方，点击都会弹出单据概览，并可由此进入本“单据详情界面”（可刷新 / 收藏 #/docdetail?id=${id}）。</div>
   </div></div>`;
@@ -4091,7 +4099,7 @@ const ABOUT_CFG = {
     started: '2026-09',
     
     tokensEstimate: '1,181,464,440 tokens',
-    milestone: 'V0.0.0 → V0.12.1',
+    milestone: 'V0.0.0 → V0.13.0',
   },
 };
 
@@ -4352,7 +4360,7 @@ async function renderSettings(v, param) {
       <button data-t="peers" class="${want === 'peers' ? 'active' : ''}">互联服务</button>
       <button data-t="loan" class="${want === 'loan' ? 'active' : ''}">借用提醒</button>
       <button data-t="desktop" class="${want === 'desktop' ? 'active' : ''}">桌面/网络</button>
-      <button data-t="mail" class="${want === 'mail' ? 'active' : ''}">邮件通知</button>
+      <button data-t="mail" class="${want === 'mail' ? 'active' : ''}">通知设置</button>
       <button data-t="logs" class="${want === 'logs' ? 'active' : ''}">系统日志</button>
       <button data-t="maintain" class="${want === 'maintain' ? 'active' : ''}">数据维护</button>
       <button data-t="dev" class="${want === 'dev' ? 'active' : ''}">开发者选项</button>
@@ -5277,10 +5285,196 @@ function desktopBody(body) {
   };
   paint();
 }
+
+
+
+function webhookBody(hostEl) {
+  if (!hostEl) return;
+  const DEF = { enable: false, url: '', secret: '', secret_set: false, keyword: '', msgtype: 'markdown', at_all: false, at_mobiles: '' };
+  const cfg = Object.assign({}, DEF);
+  const TR = { test: '手动测试', schedule: '定时', boot: '启动补发', due: '档位', manual: '手动', resend: '手工补发' };
+  const ST = { sent: ['green', '推送成功'], ok: ['green', '推送成功'], success: ['green', '推送成功'], empty: ['blue', '已检查·无内容'], failed: ['red', '推送失败'], fail: ['red', '推送失败'], error: ['red', '推送失败'] };
+  
+  let atMobilesIsArray = false;
+  const paintLogs = async () => {
+    const box = $('#wh-logbox', hostEl); if (!box) return;
+    let d = null; try { d = await api('/api/notify/webhook/logs'); } catch { return; }
+    if (!d) return;
+    const logs = (d.logs || []).slice(0, 10);
+    box.innerHTML = `<div style="border-top:1px dashed #dfe5ec;margin:14px 0 10px"></div>
+      <h4 style="margin:0 0 4px">最近推送记录（最多 10 条）</h4>
+      <table class="tbl"><thead><tr><th>时间</th><th>触发</th><th>状态</th><th>消息</th></tr></thead>
+      <tbody>${logs.map(l => { const s = ST[l.status] || ['gray', l.status || '未知'];
+        return `<tr><td class="muted">${esc(fmtDT(l.created_at))}</td>
+          <td><span class="badge gray" title="${esc(l.day || '')}">${esc(TR[l.trigger] || l.trigger || '—')}</span></td>
+          <td><span class="badge ${s[0]}">${esc(s[1])}</span></td>
+          <td class="muted">${esc(l.msg || '')}</td></tr>`; }).join('')
+        || '<tr><td colspan="4"><div class="empty"><div class="big">📭</div>暂无推送记录。保存配置后可点「发送测试消息」试推一条。</div></td></tr>'}</tbody></table>`;
+  };
+  const val = id => { const el = $('#' + id, hostEl); return el ? el.value : ''; };
+  const chk = id => { const el = $('#' + id, hostEl); return !!(el && el.checked); };
+  const save = async () => {
+    const mobiles = val('wh-at-mobiles').trim();
+    try {
+      await safeRun(() => api('/api/notify/webhook', { method: 'POST', body: JSON.stringify({
+        enable: chk('wh-enable'), url: val('wh-url').trim(), secret: val('wh-secret'), keyword: val('wh-keyword').trim(),
+        msgtype: val('wh-msgtype') === 'text' ? 'text' : 'markdown', at_all: chk('wh-at-all'),
+        at_mobiles: atMobilesIsArray ? mobiles.split(/[,，、;\s]+/).map(x => x.trim()).filter(Boolean) : mobiles,
+      }) }));
+      toast('Webhook 配置已保存');
+      paintLogs();
+    } catch {}
+  };
+  const test = async () => {
+    try {
+      const hide = loadingBox('正在发送测试消息…');
+      try { await api('/api/notify/webhook/test', { method: 'POST', body: '{}' }); } finally { hide(); }
+      toast('测试消息已发送');
+    } catch (e) { toast(e.message || '发送失败', 'err'); }
+    paintLogs();
+  };
+  const paint = c => {
+    const v = Object.assign({}, DEF, c || {});
+    cfg.enable = !!v.enable; cfg.url = v.url || ''; cfg.secret = v.secret || ''; cfg.secret_set = !!v.secret_set;
+    cfg.keyword = v.keyword || ''; cfg.msgtype = String(v.msgtype || 'markdown').toLowerCase() === 'text' ? 'text' : 'markdown';
+    cfg.at_all = !!v.at_all;
+    atMobilesIsArray = Array.isArray(v.at_mobiles);
+    cfg.at_mobiles = atMobilesIsArray ? v.at_mobiles.join(',') : String(v.at_mobiles == null ? '' : v.at_mobiles);
+    hostEl.innerHTML = `<div class="card"><div class="card-body" style="max-width:860px">
+      <h4 style="margin:0 0 6px">Webhook 通知机器人</h4>
+      <div class="hint" style="margin-bottom:12px">支持钉钉群<b>自定义机器人</b>：临期提醒 / 到期档位提醒等通知可直接推送到群聊，无需配置 SMTP。与下方邮件通知互不影响，可同时启用。</div>
+      <label class="check" style="margin-bottom:12px"><input type="checkbox" id="wh-enable" ${cfg.enable ? 'checked' : ''}> 启用 Webhook 通知</label>
+      <label class="field"><span class="lab">Webhook 地址</span><input class="input" id="wh-url" value="${esc(cfg.url)}" placeholder="https://oapi.dingtalk.com/robot/send?access_token=…"></label>
+      <div class="split">
+        <label class="field"><span class="lab">加签密钥（可选）</span><input class="input" id="wh-secret" type="password" value="${esc(cfg.secret)}" placeholder="SEC 开头"></label>
+        <label class="field"><span class="lab">自定义关键词（可选）</span><input class="input" id="wh-keyword" value="${esc(cfg.keyword)}" placeholder="如：仓库提醒"></label>
+      </div>
+      <div class="split">
+        <label class="field"><span class="lab">消息类型</span><select class="input" id="wh-msgtype"><option value="markdown" ${cfg.msgtype === 'markdown' ? 'selected' : ''}>markdown</option><option value="text" ${cfg.msgtype === 'text' ? 'selected' : ''}>text</option></select></label>
+        <label class="field"><span class="lab">@手机号（可选，逗号分隔）</span><input class="input" id="wh-at-mobiles" value="${esc(cfg.at_mobiles)}" placeholder="13800000000,13900000000"></label>
+      </div>
+      <label class="check" style="margin-bottom:8px"><input type="checkbox" id="wh-at-all" ${cfg.at_all ? 'checked' : ''}> @所有人</label>
+      <div class="hint" style="margin-top:6px">钉钉机器人的「IP 地址(段)」白名单需在钉钉机器人安全设置里填本服务器<b>出口公网 IP</b>，本系统无法代填；填了「自定义关键词」后系统会自动把关键词加入消息内容；加签密钥在钉钉机器人「加签」里获取（SEC 开头）。</div>
+      <div class="row-flex" style="gap:10px;flex-wrap:wrap;margin-top:10px">
+        <button class="btn primary" id="wh-save">保存 Webhook 配置</button>
+        <button class="btn" id="wh-test">发送测试消息</button>
+      </div>
+      ${cfg.secret_set && !cfg.secret ? '<div class="hint" style="margin-top:8px">已保存过加签密钥（此处以掩码显示），不修改可原样保存。</div>' : ''}
+      <div id="wh-logbox"></div>
+    </div></div>`;
+    $('#wh-save', hostEl).onclick = save;
+    $('#wh-test', hostEl).onclick = test;
+    paintLogs();
+  };
+  api('/api/notify/webhook').then(paint).catch(() => paint(cfg));
+}
+
+
+
+
+function notifyTplBody(hostEl) {
+  if (!hostEl) return;
+  const cfg = { remind_enable: false, remind_hour: 9, remind_interval: 1, due_enable: false, due_leads: '90,30,15,7,3,1', tpl: null, tpl_default: null };
+  const curTpl = () => ({ title: $('#ml-t-title', hostEl).value, intro: $('#ml-t-intro', hostEl).value, outro: $('#ml-t-outro', hostEl).value, sign: $('#ml-t-sign', hostEl).value });
+  const save = async () => {
+    const dEl = $('#ml-d-enable', hostEl);
+    const leads = [...hostEl.querySelectorAll('#ml-d-leads input[data-lead]:checked')].map(x => x.dataset.lead).join(',') || '90';
+    try {
+      const r = await safeRun(() => api('/api/mail/config', { method: 'POST', body: JSON.stringify({
+        mail_remind_enable: $('#ml-r-enable', hostEl).checked ? '1' : '0', mail_remind_hour: $('#ml-r-hour', hostEl).value, mail_interval: $('#ml-r-interval', hostEl).value,
+        mail_due_enable: (dEl && dEl.checked) ? '1' : '0', mail_due_leads: leads,
+        mail_tpl_title: $('#ml-t-title', hostEl).value, mail_tpl_intro: $('#ml-t-intro', hostEl).value, mail_tpl_outro: $('#ml-t-outro', hostEl).value, mail_tpl_sign: $('#ml-t-sign', hostEl).value,
+      }) }));
+      toast('模板与时间设置已保存');
+      try { await refreshMeta(); } catch {}
+      paint(r && r.tpl ? r : cfg);   
+    } catch {}
+  };
+  const paint = c => {
+    const v = c || {};
+    cfg.remind_enable = !!v.remind_enable;
+    cfg.remind_hour = (v.remind_hour === undefined ? 9 : Number(v.remind_hour)) || 0;
+    cfg.remind_interval = [1, 3, 7, 15, 30, 90].includes(Number(v.remind_interval)) ? Number(v.remind_interval) : 1;
+    cfg.due_enable = !!v.due_enable;
+    cfg.due_leads = v.due_leads || '90,30,15,7,3,1';
+    cfg.tpl_default = v.tpl_default || {}; cfg.tpl = v.tpl || {};
+    const hrs = Array.from({ length: 24 }, (_, h) => `<option value="${h}" ${h === cfg.remind_hour ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('');
+    hostEl.innerHTML = `<div class="card"><div class="card-body" style="max-width:860px">
+      <h3 style="margin:0 0 6px">模板设置</h3>
+      <div class="hint" style="margin-bottom:12px">这里的内容模板<b>同时用于邮件通知与 Webhook 推送</b>：邮件按 HTML 渲染（支持 <b>&lt;b&gt;加粗&lt;/b&gt;</b> 与换行），Webhook 按 markdown 渲染（支持 <b>**加粗**</b> 与换行，明细表格会变成列表）。</div>
+      <h4 style="margin:0 0 4px">通知内容模板</h4>
+      <div class="hint" style="margin-bottom:8px">主题与正文均可自定义，正文支持 <b>&lt;b&gt;加粗&lt;/b&gt;</b> 与换行。发送时会把下面的 <b>占位符</b> 自动替换为实际内容（未识别的占位符原样保留）：<br>
+        {实例名} 仓库/实例名称　·　{单位} 管理单位名称　·　{日期} / {时间}　·　{类型} 通知类型　·　{数量} 条目总数　·　{统计} 各类数量小结　·　{明细} 明细表格（不写也会自动附在正文中）　·　{系统名}　·　{版本}　·　{面板地址}</div>
+      <label class="field"><span class="lab">主题模板</span><input class="input" id="ml-t-title" placeholder="如：【{实例名}】{类型}（{日期}）"></label>
+      <label class="field"><span class="lab">正文开头（问候与说明）</span><textarea class="input" id="ml-t-intro" rows="4" placeholder="如：{单位}的同事，您好：…"></textarea></label>
+      <label class="field"><span class="lab">正文结尾（处理提示）</span><textarea class="input" id="ml-t-outro" rows="3"></textarea></label>
+      <label class="field"><span class="lab">落款（单位 / 仓库 / 日期）</span><textarea class="input" id="ml-t-sign" rows="3"></textarea></label>
+      <div class="row-flex" style="gap:8px;flex-wrap:wrap;align-items:center">
+        <button class="btn" id="ml-t-preview">👁 预览渲染效果（邮件 HTML）</button>
+        <select class="input" id="ml-t-kind" style="width:190px"><option value="test">示例：SMTP 测试邮件</option><option value="remind">示例：临期 / 逾期提醒汇总</option><option value="due">示例：到期待办提醒</option></select>
+        <button class="btn ghost" id="ml-t-reset">恢复默认模板</button>
+      </div>
+      <div class="hint" style="margin-top:6px">邮件顶部信息栏（仓库 / 管理单位 / 生成时间 / 条目合计）与末尾页脚说明由系统自动生成，无需写在模板里；如需自己控制明细位置，可在正文中写上 {明细}。</div>
+      <div style="border-top:1px dashed #dfe5ec;margin:14px 0 12px"></div>
+      <h4 style="margin:0 0 4px">通知时间</h4>
+      <div class="hint" style="margin:10px 0 4px;font-weight:600">自动提醒周期</div>
+      <div class="hint" style="margin-bottom:10px">长期运行时会按<b>提醒间隔</b>到期生成一次“临期提醒汇总”，并把每次发送写入数据库记录；到达<b>执行时刻</b>后，<b>邮件与 Webhook 两个渠道各自按自己的开关推送</b>。间隔天数选项：每天=1 天；每3个月≈90 天等。每天在<b>执行时刻</b>自动检查：距上次自动发送已达间隔才发送；服务器启动时读取记录，若当天<b>应发却漏发</b>（已过执行时刻仍无记录）才补发一次并留档，未到期或当天已发则不发。</div>
+      <div class="row-flex" style="gap:14px;flex-wrap:wrap;align-items:center">
+        <label class="check"><input type="checkbox" id="ml-r-enable" ${cfg.remind_enable ? 'checked' : ''}> 启用自动提醒</label>
+        <label class="field" style="width:170px"><span class="lab">提醒间隔</span><select class="input" id="ml-r-interval">${[[1, '每天'], [3, '每 3 天'], [7, '每 7 天'], [15, '每 15 天'], [30, '每 1 个月'], [90, '每 3 个月']].map(([v, t]) => `<option value="${v}" ${v === cfg.remind_interval ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+        <label class="field" style="width:160px"><span class="lab">执行时刻</span><select class="input" id="ml-r-hour">${hrs}</select></label>
+      </div>
+      <div style="border-top:1px dashed #dfe5ec;margin:14px 0 12px"></div>
+      <div class="hint" style="margin:0 0 4px;font-weight:600">到期档位提醒（多日提醒）</div>
+      <div class="hint" style="margin-bottom:8px">对每个计量器具 / 药品，在它<b>距到期分别为所选提前天数</b>时各提醒一次（如同一件有效期 90、30、7、3、1 天前各提醒一次）；同一对象同一档位只提醒一次，越临近越密。可与上方“周期提醒”并存，同样由邮件与 Webhook 各自按开关推送。</div>
+      <label class="check" style="margin-bottom:8px"><input type="checkbox" id="ml-d-enable" ${cfg.due_enable ? 'checked' : ''}> 启用到期档位提醒</label>
+      <div class="hint" style="margin-bottom:6px;font-weight:600">提前天数档位（可多选）：</div>
+      <div class="row-flex" style="gap:6px;flex-wrap:wrap" id="ml-d-leads">${[90, 60, 45, 30, 15, 7, 3, 1].map(v => { const on = cfg.due_leads.split(/[,，、;\s]+/).map(Number).includes(v); return `<label class="check"><input type="checkbox" data-lead="${v}" ${on ? 'checked' : ''}> ${v} 天</label>`; }).join('')}</div>
+      <div class="row-flex" style="gap:10px;flex-wrap:wrap;margin-top:10px">
+        <button class="btn primary" id="ml-tpl-save">保存模板与时间设置</button>
+      </div>
+    </div></div>`;
+    
+    const T0 = Object.assign({}, cfg.tpl_default || {}, cfg.tpl || {});
+    $('#ml-t-title', hostEl).value = T0.title || '';
+    $('#ml-t-intro', hostEl).value = T0.intro || '';
+    $('#ml-t-outro', hostEl).value = T0.outro || '';
+    $('#ml-t-sign', hostEl).value = T0.sign || '';
+    $('#ml-tpl-save', hostEl).onclick = save;
+    $('#ml-t-reset', hostEl).onclick = () => {
+      const D = cfg.tpl_default || {};
+      $('#ml-t-title', hostEl).value = D.title || ''; $('#ml-t-intro', hostEl).value = D.intro || '';
+      $('#ml-t-outro', hostEl).value = D.outro || ''; $('#ml-t-sign', hostEl).value = D.sign || '';
+      toast('已填入默认模板，点「保存模板与时间设置」后生效');
+    };
+    $('#ml-t-preview', hostEl).onclick = async () => {
+      try {
+        const hide = loadingBox('正在渲染预览…');
+        let r; try { r = await api('/api/mail/preview', { method: 'POST', body: JSON.stringify(Object.assign({ kind: $('#ml-t-kind', hostEl).value }, curTpl())) }); } finally { hide(); }
+        const { el, close } = modal({ title: '渲染效果预览', wide: true,
+          body: `<div class="hint" style="margin-bottom:8px">主题：<b>${esc(r.subject)}</b><br>下方为按当前主题 / 正文模板 + 示例数据渲染的效果（不会发送，也不会保存配置）。</div>
+            <iframe id="ms-frame" style="width:100%;height:62vh;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`,
+          foot: '<button class="btn" data-c>关闭</button>' });
+        $$('[data-c]', el).forEach(x => x.onclick = close);
+        const f = $('#ms-frame', el); f.setAttribute('sandbox', ''); f.srcdoc = r.html;
+      } catch (e) { toast(e.message || '预览失败', 'err'); }
+    };
+  };
+  api('/api/mail/config').then(paint).catch(() => paint(cfg));
+}
 function mailBody(body) {
+  
+  
+  
+  body.innerHTML = '';
+  const tplHost = document.createElement('div'); body.appendChild(tplHost);
+  const whHost = document.createElement('div'); body.appendChild(whHost);
+  webhookBody(whHost);
+  const mailHost = document.createElement('div'); body.appendChild(mailHost);
+  notifyTplBody(tplHost);
   const a = state.auth || {};
   const isAdminLogged = a.mode === 'login' ? !!(a.current && a.current.role === 'admin') : true; 
-  const cfg = { enable: '0', host: '', port: '465', secure: '1', tls_verify: true, user: '', pass: '', from: '', to: '', remind_enable: false, remind_hour: 9, remind_interval: 1, due_enable: false, due_leads: '90,30,15,7,3,1', tpl: null, tpl_default: null };
+  const cfg = { enable: '0', host: '', port: '465', secure: '1', tls_verify: true, user: '', pass: '', from: '', to: '' };
   const TR = { schedule: '定时', boot: '启动补发', due: '档位', manual: '手动', resend: '手工补发' };
   const ST = { sent: ['green', '已发送'], empty: ['blue', '已检查·无内容'], failed: ['red', '发送失败'] };
   const paintLogs = async () => {
@@ -5302,16 +5496,16 @@ function mailBody(body) {
         || '<tr><td colspan="6"><div class="empty"><div class="big">📭</div>暂无发送记录。定时 / 启动补发 / 手动发送与漏发检查都会在此数据库留档。</div></td></tr>'}</tbody></table>
       <div class="hint" style="margin-top:6px">每天执行时刻自动检查并<b>在数据库留档</b>；“周期提醒”按间隔到期发送汇总（含 90 天内临期/过期/借用超期），触发方式显示为 定时/启动补发；“档位提醒”对每件到期物按其提前档位各提醒一次，触发方式显示为 档位。<b>判定口径</b>：只要当天<b>成功发出过任意一封邮件</b>（周期汇总 / 档位提醒 / 手动发送 / 手工补发）就算“已发送”，不再显示漏发；红色“漏发”= 当天应提醒却<b>一封都没发出去</b>；灰色“未到期”= 不在间隔应发日。服务器启动时读取记录，已过执行时刻仍无记录才补发并留档。</div>`;
   };
+  
   const save = async () => {
     try {
-      await safeRun(() => api('/api/mail/config', { method: 'POST', body: JSON.stringify({
+      const r = await safeRun(() => api('/api/mail/config', { method: 'POST', body: JSON.stringify({
         mail_enable: $('#ml-enable', body).checked ? '1' : '0', mail_host: $('#ml-host', body).value.trim(), mail_port: $('#ml-port', body).value.trim(), mail_secure: $('#ml-secure', body).checked ? '1' : '0', mail_tls_verify: ($('#ml-tls-verify', body) && !$('#ml-tls-verify', body).checked) ? '0' : '1',
         mail_user: $('#ml-user', body).value.trim(), mail_pass: $('#ml-pass', body).value, mail_from: $('#ml-from', body).value.trim(), mail_to: $('#ml-to', body).value.trim(),
-        mail_remind_enable: $('#ml-r-enable', body).checked ? '1' : '0', mail_remind_hour: $('#ml-r-hour', body).value, mail_interval: $('#ml-r-interval', body).value,
-        mail_due_enable: ($('#ml-d-enable', body) ? ($('#ml-d-enable', body).checked ? '1' : '0') : '0'), mail_due_leads: [...document.querySelectorAll('#ml-d-leads input[data-lead]:checked')].map(x => x.dataset.lead).join(',') || '90',
-        mail_tpl_title: $('#ml-t-title', body).value, mail_tpl_intro: $('#ml-t-intro', body).value, mail_tpl_outro: $('#ml-t-outro', body).value, mail_tpl_sign: $('#ml-t-sign', body).value,
       }) }));
-      toast('邮件配置已保存'); await refreshMeta(); mailBody(body);
+      toast('邮件配置已保存');
+      try { await refreshMeta(); } catch {}
+      paint(r && r.port !== undefined ? r : cfg);   
     } catch {}
   };
   const act = async (url, okTxt) => {
@@ -5322,13 +5516,9 @@ function mailBody(body) {
   };
   const paint = c => {
     cfg.enable = c.enable ? '1' : '0'; cfg.host = c.host || ''; cfg.port = String(c.port || 465); cfg.secure = c.secure ? '1' : '0'; cfg.tls_verify = !(c.tls_verify === false || c.tls_verify === '0'); cfg.user = c.user || ''; cfg.pass = c.pass || ''; cfg.from = c.from || ''; cfg.to = c.to || '';
-    cfg.remind_enable = !!c.remind_enable; cfg.remind_hour = (c.remind_hour === undefined ? 9 : Number(c.remind_hour)) || 0; cfg.remind_interval = [1, 3, 7, 15, 30, 90].includes(Number(c.remind_interval)) ? Number(c.remind_interval) : 1;
-    cfg.due_enable = !!c.due_enable; cfg.due_leads = c.due_leads || '90,30,15,7,3,1';
-    cfg.tpl_default = c.tpl_default || {}; cfg.tpl = c.tpl || {};
-    const hrs = Array.from({ length: 24 }, (_, h) => `<option value="${h}" ${h === cfg.remind_hour ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('');
-    body.innerHTML = `<div class="card"><div class="card-body" style="max-width:860px">
+    mailHost.innerHTML = `<div class="card"><div class="card-body" style="max-width:860px">
       <h3 style="margin:0 0 6px">邮件通知（SMTP）</h3>
-      <div class="hint" style="margin-bottom:12px">配置后可手动发送<b>测试邮件</b>与<b>临期提醒汇总</b>（计量器具/药品临期、借用超期未还）；也可按下方“周期”自动提醒。请填写你自己的 SMTP 服务器。</div>
+      <div class="hint" style="margin-bottom:12px">配置后可手动发送<b>测试邮件</b>与<b>临期提醒汇总</b>（计量器具/药品临期、借用超期未还）；也可按上方「模板设置 → 通知时间」自动提醒。请填写你自己的 SMTP 服务器。</div>
       <label class="check" style="margin-bottom:12px"><input type="checkbox" id="ml-enable" ${cfg.enable === '1' ? 'checked' : ''}> 启用邮件通知</label>
       <div class="split">
         <label class="field"><span class="lab">SMTP 服务器地址</span><input class="input" id="ml-host" value="${esc(cfg.host)}" placeholder="如 smtp.qq.com / smtp.163.com"></label>
@@ -5344,34 +5534,6 @@ function mailBody(body) {
         <label class="field"><span class="lab">发件人邮箱</span><input class="input" id="ml-from" value="${esc(cfg.from)}" placeholder="留空则用账号"></label>
         <label class="field"><span class="lab">收件人邮箱（多个用 , 或空格分隔）</span><input class="input" id="ml-to" value="${esc(cfg.to)}" placeholder="you@example.com"></label>
       </div>
-      <div style="border-top:1px dashed #dfe5ec;margin:14px 0 12px"></div>
-      <h4 style="margin:0 0 4px">自动提醒周期</h4>
-      <div class="hint" style="margin-bottom:10px">长期运行时会按<b>提醒间隔</b>到期发送一次“临期提醒汇总”，并把每次发送写入数据库记录。间隔天数选项：每天=1 天；每3个月≈90 天等。每天在<b>执行时刻</b>自动检查：距上次自动发送已达间隔才发送；服务器启动时读取记录，若当天<b>应发却漏发</b>（已过执行时刻仍无记录）才补发一次并留档，未到期或当天已发则不发。</div>
-      <div class="row-flex" style="gap:14px;flex-wrap:wrap;align-items:center">
-        <label class="check"><input type="checkbox" id="ml-r-enable" ${cfg.remind_enable ? 'checked' : ''}> 启用自动提醒</label>
-        <label class="field" style="width:170px"><span class="lab">提醒间隔</span><select class="input" id="ml-r-interval">${[[1, '每天'], [3, '每 3 天'], [7, '每 7 天'], [15, '每 15 天'], [30, '每 1 个月'], [90, '每 3 个月']].map(([v, t]) => `<option value="${v}" ${v === cfg.remind_interval ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
-        <label class="field" style="width:160px"><span class="lab">执行时刻</span><select class="input" id="ml-r-hour">${hrs}</select></label>
-      </div>
-      <div style="border-top:1px dashed #dfe5ec;margin:14px 0 12px"></div>
-      <h4 style="margin:0 0 4px">到期档位提醒（多日提醒）</h4>
-      <div class="hint" style="margin-bottom:8px">对每个计量器具 / 药品，在它<b>距到期分别为所选提前天数</b>时各提醒一次（如同一件有效期 90、30、7、3、1 天前各收一封）；同一对象同一档位只提醒一次，越临近越密。可与上方“周期提醒”并存。</div>
-      <label class="check" style="margin-bottom:8px"><input type="checkbox" id="ml-d-enable" ${cfg.due_enable ? 'checked' : ''}> 启用到期档位提醒</label>
-      <div class="hint" style="margin-bottom:6px;font-weight:600">提前天数档位（可多选）：</div>
-      <div class="row-flex" style="gap:6px;flex-wrap:wrap" id="ml-d-leads">${[90, 60, 45, 30, 15, 7, 3, 1].map(v => { const on = cfg.due_leads.split(/[,，、;\s]+/).map(Number).includes(v); return `<label class="check"><input type="checkbox" data-lead="${v}" ${on ? 'checked' : ''}> ${v} 天</label>`; }).join('')}</div>
-      <div style="border-top:1px dashed #dfe5ec;margin:14px 0 12px"></div>
-      <h4 style="margin:0 0 4px">邮件内容模板</h4>
-      <div class="hint" style="margin-bottom:8px">主题与正文均可自定义，正文支持 <b>&lt;b&gt;加粗&lt;/b&gt;</b> 与换行。发送时会把下面的 <b>占位符</b> 自动替换为实际内容（未识别的占位符原样保留）：<br>
-        {实例名} 仓库/实例名称　·　{单位} 管理单位名称　·　{日期} / {时间}　·　{类型} 邮件类型　·　{数量} 条目总数　·　{统计} 各类数量小结　·　{明细} 明细表格（不写也会自动附在正文中）　·　{系统名}　·　{版本}　·　{面板地址}</div>
-      <label class="field"><span class="lab">邮件主题模板</span><input class="input" id="ml-t-title" placeholder="如：【{实例名}】{类型}（{日期}）"></label>
-      <label class="field"><span class="lab">正文开头（问候与说明）</span><textarea class="input" id="ml-t-intro" rows="4" placeholder="如：{单位}的同事，您好：…"></textarea></label>
-      <label class="field"><span class="lab">正文结尾（处理提示）</span><textarea class="input" id="ml-t-outro" rows="3"></textarea></label>
-      <label class="field"><span class="lab">落款（单位 / 仓库 / 日期）</span><textarea class="input" id="ml-t-sign" rows="3"></textarea></label>
-      <div class="row-flex" style="gap:8px;flex-wrap:wrap;align-items:center">
-        <button class="btn" id="ml-t-preview">👁 预览邮件效果</button>
-        <select class="input" id="ml-t-kind" style="width:190px"><option value="test">示例：SMTP 测试邮件</option><option value="remind">示例：临期 / 逾期提醒汇总</option><option value="due">示例：到期待办提醒</option></select>
-        <button class="btn ghost" id="ml-t-reset">恢复默认模板</button>
-      </div>
-      <div class="hint" style="margin-top:6px">邮件顶部信息栏（仓库 / 管理单位 / 生成时间 / 条目合计）与末尾页脚说明由系统自动生成，无需写在模板里；如需自己控制明细位置，可在正文中写上 {明细}。</div>
       <div class="row-flex" style="gap:10px;flex-wrap:wrap;margin-top:10px">
         <button class="btn primary" id="ml-save">保存配置</button>
         <button class="btn" id="ml-test">✉ 发送测试邮件</button>
@@ -5412,31 +5574,6 @@ function mailBody(body) {
         toast((r && r.message) || '已补发');
         paintLogs();
       } catch (e) { toast(e.message || '补发失败', 'err'); }
-    };
-    
-    const T0 = Object.assign({}, cfg.tpl_default || {}, cfg.tpl || {});
-    $('#ml-t-title', body).value = T0.title || '';
-    $('#ml-t-intro', body).value = T0.intro || '';
-    $('#ml-t-outro', body).value = T0.outro || '';
-    $('#ml-t-sign', body).value = T0.sign || '';
-    const curTpl = () => ({ title: $('#ml-t-title', body).value, intro: $('#ml-t-intro', body).value, outro: $('#ml-t-outro', body).value, sign: $('#ml-t-sign', body).value });
-    $('#ml-t-reset', body).onclick = () => {
-      const D = cfg.tpl_default || {};
-      $('#ml-t-title', body).value = D.title || ''; $('#ml-t-intro', body).value = D.intro || '';
-      $('#ml-t-outro', body).value = D.outro || ''; $('#ml-t-sign', body).value = D.sign || '';
-      toast('已填入默认模板，点「保存配置」后生效');
-    };
-    $('#ml-t-preview', body).onclick = async () => {
-      try {
-        const hide = loadingBox('正在渲染预览…');
-        let r; try { r = await api('/api/mail/preview', { method: 'POST', body: JSON.stringify(Object.assign({ kind: $('#ml-t-kind', body).value }, curTpl())) }); } finally { hide(); }
-        const { el, close } = modal({ title: '邮件效果预览', wide: true,
-          body: `<div class="hint" style="margin-bottom:8px">主题：<b>${esc(r.subject)}</b><br>下方为按当前主题 / 正文模板 + 示例数据渲染的效果（不会发送邮件，也不会保存配置）。</div>
-            <iframe id="ms-frame" style="width:100%;height:62vh;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>`,
-          foot: '<button class="btn" data-c>关闭</button>' });
-        $$('[data-c]', el).forEach(x => x.onclick = close);
-        const f = $('#ms-frame', el); f.setAttribute('sandbox', ''); f.srcdoc = r.html;
-      } catch (e) { toast(e.message || '预览失败', 'err'); }
     };
     paintLogs();
   };
@@ -7095,6 +7232,16 @@ function globalSearchInit() {
 
 
 const CHANGELOG = [
+  {
+    ver: '0.13.0', title: '通知设置三卡片（模板 / Webhook / 邮件）、钉钉群机器人 Webhook 通知、盘库与出入库「分配单号」列', date: '2026-12-26',
+    items: [
+      '「系统设置」里的<b>邮件通知</b>改名<b>通知设置</b>，并重排为三张卡片：<b>模板设置</b>（通知内容模板 + 通知时间）、<b>Webhook 通知机器人</b>、<b>邮件通知（SMTP）</b>，各自配置互不干扰。',
+      '新增<b>钉钉群机器人 Webhook 通知</b>：填群机器人地址即可推送，支持<b>加签密钥</b>、<b>自定义关键词</b>、<b>@手机号 / @所有人</b>，消息可为 <b>markdown</b> 或 <b>text</b> 格式；可一键发送测试消息，每次推送都在<b>推送记录</b>里留档（最近 50 条）。',
+      'Webhook 与邮件<b>各自独立开关、各自去重</b>：邮件没启用（或今天已发过）也照常推送，Webhook 失败不会影响邮件发送。',
+      'Webhook 推送内容与邮件<b>共用同一套内容模板</b>：按 markdown 渲染，邮件里的明细表格会自动转成列表，两种渠道看到的提醒一致。',
+      '盘库页与出入库页新增<b>「分配单号」列</b>（按行录入，可留空）；单据明细新增 <code>document_lines.alloc_no</code> 并随单据一并保存，<b>单据详情</b>里可直接查看。',
+    ],
+  },
   {
     ver: '0.12.1', title: '跨库流转按钮修复、数据刷新与 PDF 导出修复、安全加固', date: '2026-12',
     items: [
