@@ -24,7 +24,7 @@ const { spawnSync, spawn } = require('child_process');
 
 
 
-const APP_VERSION = '0.12.0';
+const APP_VERSION = '0.12.1';
 
 const ROOT = __dirname;
 
@@ -346,6 +346,10 @@ ensureColumn('skus', 'alloc_no', "TEXT NOT NULL DEFAULT '-'");
 if (!hasAllocCol) { try { db.exec("UPDATE skus SET alloc_no='-' WHERE alloc_no IS NULL OR alloc_no=''"); } catch {} }
 ensureColumn('document_lines', 'location', "TEXT NOT NULL DEFAULT ''"); 
 
+
+ensureColumn('serial_numbers', 'prev_out_doc_id', 'INTEGER DEFAULT NULL');
+ensureColumn('serial_numbers', 'prev_out_at', 'TEXT DEFAULT NULL');
+
 (function migrateRoles() {
   const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
   const def = row ? String(row.sql || '') : '';
@@ -392,15 +396,21 @@ ensureColumn('document_lines', 'location', "TEXT NOT NULL DEFAULT ''");
       created_at TEXT NOT NULL,
       category_id INTEGER DEFAULT NULL,
       low_watch INTEGER NOT NULL DEFAULT 1,
-      location_id INTEGER DEFAULT NULL
+      location_id INTEGER DEFAULT NULL,
+      kind TEXT NOT NULL DEFAULT 'sku',
+      init_qty INTEGER NOT NULL DEFAULT 0,
+      alloc_no TEXT NOT NULL DEFAULT '-'
     );`);
-    db.exec(`INSERT INTO skus_mig(id,sku_code,name,spec,unit,sn_managed,location,active,remark,created_at,category_id,low_watch,location_id)
-      SELECT id,sku_code,name,spec,unit,sn_managed,location,active,remark,created_at,category_id,low_watch,location_id FROM skus;`);
+    db.exec(`INSERT INTO skus_mig(id,sku_code,name,spec,unit,sn_managed,location,active,remark,created_at,category_id,low_watch,location_id,kind,init_qty,alloc_no)
+      SELECT id,sku_code,name,spec,unit,sn_managed,location,active,remark,created_at,category_id,low_watch,location_id,
+             COALESCE(kind,'sku'), COALESCE(init_qty,0), COALESCE(alloc_no,'-')
+        FROM skus;`);
     db.exec('DROP TABLE skus;');
     db.exec('ALTER TABLE skus_mig RENAME TO skus;');
     db.exec('COMMIT');
+    db.exec('PRAGMA foreign_keys=ON;');
     console.log('迁移：已允许物资编码重复');
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  } catch (e) { db.exec('ROLLBACK'); try { db.exec('PRAGMA foreign_keys=ON;'); } catch { } throw e; }
 })();
 
 (function migrateLocNameUnique() {
@@ -424,8 +434,9 @@ ensureColumn('document_lines', 'location', "TEXT NOT NULL DEFAULT ''");
     db.exec('DROP TABLE locations;');
     db.exec('ALTER TABLE locations_mig RENAME TO locations;');
     db.exec('COMMIT');
+    db.exec('PRAGMA foreign_keys=ON;');
     console.log('迁移：存放位置名称已允许重复（按 id 区分）');
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  } catch (e) { db.exec('ROLLBACK'); try { db.exec('PRAGMA foreign_keys=ON;'); } catch { } throw e; }
 })();
 
 (function backfillSkuLocIds() {
@@ -1258,7 +1269,9 @@ function parseLines(lines, docType, stock, printMode) {
   }
   return results;
 }
-function createDoc(body) {
+
+function createDoc(body) { return tx(() => createDocCore(body)); }
+function createDocCore(body) {
   const type = body.type;
   if (!DOC_META[type] || type === 'list') throw new Error('单据类型不正确');
   const operator = (body.operator || '').trim() || getSetting('default_operator', '');
@@ -1272,63 +1285,62 @@ function createDoc(body) {
   
   const docDay = validYmd(body.doc_date);
   const createdAt = docDay ? (docDay + ' ' + now().slice(11)) : now();
-  return tx(() => {
-    if (type === 'in' || type === 'out') {
-      const lines = parseLines(body.lines, type, stock);
-      const docNo = docNoOverride || nextDocNo(type, docDay);
-      const ri = iDoc.run(type, docNo, party, operator, docLocationFrom(body.location, lines, location), remark, createdAt);
-      const docId = Number(ri.lastInsertRowid);
-      for (const L of lines) {
-        const signed = (type === 'in' ? 1 : -1) * L.qty;
-        iLine.run(docId, L.sku.id, L.sku.sku_code, L.sku.name, L.sku.spec, L.sku.unit, 0, 0, signed, L.sns.join('\n'), '', L.location || '');
-        if (L.snManaged) {
-          for (const sn of L.sns) {
-            if (type === 'in') {
-              const ex = sget('SELECT id,status FROM serial_numbers WHERE sku_id=? AND sn=?', L.sku.id, sn);
-              if (ex) {
-                if (ex.status !== 'out') throw new Error(`【${L.sku.sku_code}】SN ${sn} 已在库，不能重复入库`);
-                db.prepare("UPDATE serial_numbers SET status='in', in_doc_id=?, out_doc_id=NULL, in_at=?, out_at=NULL, remark='退回入库' WHERE id=?").run(docId, now(), ex.id);
-              } else { iSn.run(L.sku.id, sn, 'in', docId, null, now(), null, ''); }
-            } else { const ex = sget("SELECT * FROM serial_numbers WHERE sku_id=? AND sn=? AND status='in'", L.sku.id, sn); uSnOut.run(docId, now(), '', ex.id); }
-          }
-        }
-      }
-      return sget('SELECT * FROM documents WHERE id=?', docId);
-    }
-    
-    const items = Array.isArray(body.items) ? body.items : [];
-    if (!items.length) throw new Error('盘库明细不能为空');
-    const docNo = docNoOverride || nextDocNo('count', docDay);
-    const ri = iDoc.run('count', docNo, body.supplier || '', operator, location, remark, createdAt);
+  if (type === 'in' || type === 'out') {
+    const lines = parseLines(body.lines, type, stock);
+    const docNo = docNoOverride || nextDocNo(type, docDay);
+    const ri = iDoc.run(type, docNo, party, operator, docLocationFrom(body.location, lines, location), remark, createdAt);
     const docId = Number(ri.lastInsertRowid);
-    for (const it of items) {
-      const sku = requireSku(Number(it.sku_id));
-      const actual = parseInt(it.actual_qty, 10);
-      if (!(actual >= 0)) throw new Error(`【${sku.sku_code}】实盘数量必须≥0`);
-      const book = stock.get(sku.id) || 0;
-      let missing = [], added = [];
-      if (sku.sn_managed) {
-        const cur = new Set(inStockSns(sku.id).map(s => s.sn));
-        missing = escSnList(it.missing_sns);
-        added = escSnList(it.added_sns);
-        const notCur = missing.filter(s => !cur.has(s));
-        if (notCur.length) throw new Error(`【${sku.sku_code}】以下盘亏 SN 不在当前库存中：${notCur.slice(0, 8).join('、')}`);
-        for (const s of added) { if (cur.has(s)) throw new Error(`【${sku.sku_code}】以下盘盈 SN 已在库存中：${s}`); if (sget('SELECT id FROM serial_numbers WHERE sku_id=? AND sn=?', sku.id, s)) throw new Error(`【${sku.sku_code}】SN ${s} 已存在（历史）`); }
-        const after = cur.size - missing.length + added.length;
-        if (after !== actual) throw new Error(`【${sku.sku_code}】SN 核对结果(在库 ${cur.size} - 盘亏 ${missing.length} + 盘盈 ${added.length} = ${after}) 与实盘数量 ${actual} 不一致`);
-        if (missing.length || added.length) {
-          for (const m of missing) { const ex = sget("SELECT * FROM serial_numbers WHERE sku_id=? AND sn=? AND status='in'", sku.id, m); uSnOut.run(docId, now(), '盘亏', ex.id); }
-          for (const a of added) iSn.run(sku.id, a, 'in', docId, null, now(), null, '盘盈');
+    for (const L of lines) {
+      const signed = (type === 'in' ? 1 : -1) * L.qty;
+      iLine.run(docId, L.sku.id, L.sku.sku_code, L.sku.name, L.sku.spec, L.sku.unit, 0, 0, signed, L.sns.join('\n'), '', L.location || '');
+      if (L.snManaged) {
+        for (const sn of L.sns) {
+          if (type === 'in') {
+            const ex = sget('SELECT id,status FROM serial_numbers WHERE sku_id=? AND sn=?', L.sku.id, sn);
+            if (ex) {
+              if (ex.status !== 'out') throw new Error(`【${L.sku.sku_code}】SN ${sn} 已在库，不能重复入库`);
+              
+              db.prepare("UPDATE serial_numbers SET status='in', in_doc_id=?, out_doc_id=NULL, in_at=?, out_at=NULL, remark='退回入库', prev_out_doc_id=out_doc_id, prev_out_at=out_at WHERE id=?").run(docId, now(), ex.id);
+            } else { iSn.run(L.sku.id, sn, 'in', docId, null, now(), null, ''); }
+          } else { const ex = sget("SELECT * FROM serial_numbers WHERE sku_id=? AND sn=? AND status='in'", L.sku.id, sn); uSnOut.run(docId, now(), '', ex.id); }
         }
-        const snText = [...missing.map(s => '亏:' + s), ...added.map(s => '盈:' + s)].join('  ');
-        iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, cur.size, actual, actual - cur.size, snText, it.remark || '', '');
-      } else {
-        const diff = actual - book;
-        iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, book, actual, diff, '', it.remark || '', '');
       }
     }
     return sget('SELECT * FROM documents WHERE id=?', docId);
-  });
+  }
+  
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (!items.length) throw new Error('盘库明细不能为空');
+  const docNo = docNoOverride || nextDocNo('count', docDay);
+  const ri = iDoc.run('count', docNo, body.supplier || '', operator, location, remark, createdAt);
+  const docId = Number(ri.lastInsertRowid);
+  for (const it of items) {
+    const sku = requireSku(Number(it.sku_id));
+    const actual = parseInt(it.actual_qty, 10);
+    if (!(actual >= 0)) throw new Error(`【${sku.sku_code}】实盘数量必须≥0`);
+    const book = stock.get(sku.id) || 0;
+    let missing = [], added = [];
+    if (sku.sn_managed) {
+      const cur = new Set(inStockSns(sku.id).map(s => s.sn));
+      missing = escSnList(it.missing_sns);
+      added = escSnList(it.added_sns);
+      const notCur = missing.filter(s => !cur.has(s));
+      if (notCur.length) throw new Error(`【${sku.sku_code}】以下盘亏 SN 不在当前库存中：${notCur.slice(0, 8).join('、')}`);
+      for (const s of added) { if (cur.has(s)) throw new Error(`【${sku.sku_code}】以下盘盈 SN 已在库存中：${s}`); if (sget('SELECT id FROM serial_numbers WHERE sku_id=? AND sn=?', sku.id, s)) throw new Error(`【${sku.sku_code}】SN ${s} 已存在（历史）`); }
+      const after = cur.size - missing.length + added.length;
+      if (after !== actual) throw new Error(`【${sku.sku_code}】SN 核对结果(在库 ${cur.size} - 盘亏 ${missing.length} + 盘盈 ${added.length} = ${after}) 与实盘数量 ${actual} 不一致`);
+      if (missing.length || added.length) {
+        for (const m of missing) { const ex = sget("SELECT * FROM serial_numbers WHERE sku_id=? AND sn=? AND status='in'", sku.id, m); uSnOut.run(docId, now(), '盘亏', ex.id); }
+        for (const a of added) iSn.run(sku.id, a, 'in', docId, null, now(), null, '盘盈');
+      }
+      const snText = [...missing.map(s => '亏:' + s), ...added.map(s => '盈:' + s)].join('  ');
+      iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, cur.size, actual, actual - cur.size, snText, it.remark || '', '');
+    } else {
+      const diff = actual - book;
+      iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, book, actual, diff, '', it.remark || '', '');
+    }
+  }
+  return sget('SELECT * FROM documents WHERE id=?', docId);
 }
 
 
@@ -1895,7 +1907,9 @@ function saveSettingsAll(body) {
 }
 
 app.get('/api/health', (req, res) => ok(res, { time: now(), version: 1 }));
-app.get('/api/meta', (req, res) => ok(res, { settings: settingsObj(), templates: templateList(), docTypes: DOC_META, brandLimits: BRAND_LIMITS, edition: EDITION, update: updateBrief(), stats: statsInfo(), auth: { mode: authMode(), current: publicUser(sessionUser(req)), has_admin: adminCount() > 0 }, interlink: { count: sget('SELECT COUNT(*) AS c FROM peers WHERE enabled=1').c }, dev: { flow: true, extauth: devEnabled('extauth'), dingtalk: devEnabled('dingtalk') }, setup: { done: isSetupDone() }, data_dir: DATA_DIR, desktop: !!(process.env.THM_DESKTOP && process.env.THM_DESKTOP !== '0'), listen: { host: LISTEN_HOST, port: PORT }, https: { enable: httpsCfg().enable, port: httpsCfg().port, urls: httpsUrls(httpsCfg().port) } }));
+
+function metaSettings(req) { const s = settingsObj(); if (!isAdminRequest(req)) s.peer_token = ''; return s; }
+app.get('/api/meta', (req, res) => ok(res, { settings: metaSettings(req), templates: templateList(), docTypes: DOC_META, brandLimits: BRAND_LIMITS, edition: EDITION, update: updateBrief(), stats: statsInfo(), auth: { mode: authMode(), current: publicUser(sessionUser(req)), has_admin: adminCount() > 0 }, interlink: { count: sget('SELECT COUNT(*) AS c FROM peers WHERE enabled=1').c }, dev: { flow: true, extauth: devEnabled('extauth'), dingtalk: devEnabled('dingtalk') }, setup: { done: isSetupDone() }, data_dir: DATA_DIR, desktop: !!(process.env.THM_DESKTOP && process.env.THM_DESKTOP !== '0'), listen: { host: LISTEN_HOST, port: PORT }, https: { enable: httpsCfg().enable, port: httpsCfg().port, urls: httpsUrls(httpsCfg().port) } }));
 
 
 
@@ -1930,7 +1944,7 @@ const API_DOC_GROUPS = [
     ['GET', '/api/health', '健康检查：服务时间等'],
     ['GET', '/api/meta', '运行元信息：设置、模板、单据类型、登录态、互联数、开发者开关、监听地址等'],
     ['GET', '/api', '本接口文档页（浏览器打开为 HTML；加 ?format=json 返回 JSON 清单）'],
-    ['GET', '/api/settings', '读取系统设置'],
+    ['GET', '/api/settings', '读取系统设置', 'admin'],
     ['POST', '/api/settings', '保存系统设置（常规 / 邮件 / 借用提醒等白名单字段）', 'admin'],
     ['GET', '/api/logs/config', '读取操作日志配置（保留天数 / 记录等级）', 'admin'],
     ['POST', '/api/logs/config', '保存操作日志配置（0 天 = 永久保留）', 'admin'],
@@ -1985,8 +1999,8 @@ const API_DOC_GROUPS = [
     ['GET', '/api/docs/:id', '单据详情（含明细行）'],
     ['POST', '/api/docs/:id/revoke', '撤回单据（期初导入单会连带冲红本次新建的物资 / 类别 / 库位）'],
     ['GET', '/api/templates', '活动模板清单'],
-    ['POST', '/api/templates/:key/reset', '恢复该模板为内置默认'],
-    ['POST', '/api/templates/:key/upload', '上传自定义模板（key = in / out / count / list）'],
+    ['POST', '/api/templates/:key/reset', '恢复该模板为内置默认', 'admin'],
+    ['POST', '/api/templates/:key/upload', '上传自定义模板（key = in / out / count / list）', 'admin'],
     ['GET', '/api/templates/:key/download', '下载活动模板'],
     ['GET', '/api/templates/sample/:key', '下载内置示例模板'],
     ['GET', '/api/templates/:key/layout', '模板版式 + 示例行（前端实时渲染效果图，不依赖原生组件）'],
@@ -2088,9 +2102,9 @@ const API_DOC_GROUPS = [
   ] },
   { name: '数据中心：总览 / 草稿 / 备份 / 桌面', hint: '仪表盘、演示数据、暂存草稿、备份与迁移、桌面运行配置', items: [
     ['GET', '/api/dashboard', '仪表盘：统计、低库存、临期、在借、待我处理等'],
-    ['POST', '/api/seed', '写入演示物资（库内已有内容时拒绝）'],
+    ['POST', '/api/seed', '写入演示物资（库内已有内容时拒绝）', 'admin'],
     ['GET', '/api/demo-state', '演示数据状态：是否为空库 / 是否含演示数据'],
-    ['POST', '/api/demo/clear', '清除演示物资（被引用的保留）'],
+    ['POST', '/api/demo/clear', '清除演示物资（被引用的保留）', 'admin'],
     ['GET', '/api/drafts', '暂存草稿列表（出入库 / 盘存）'],
     ['GET', '/api/drafts/:id', '读取草稿内容'],
     ['POST', '/api/drafts', '新建 / 更新草稿（payload ≤ 300KB）'],
@@ -2099,13 +2113,13 @@ const API_DOC_GROUPS = [
     ['POST', '/api/admin/reset', '重建默认模板与基础数据（危险操作，需确认串）', 'admin'],
     ['POST', '/api/admin/clear-data', '清空业务数据（保留账号 / 设置 / 模板 / 品牌）', 'admin'],
     ['POST', '/api/admin/factory-reset', '恢复出厂设置（需键入确认语，不可恢复）', 'admin'],
-    ['GET', '/api/backup/export-all', '导出全量数据包 zip（一致性快照 + 模板 + 品牌 + 特化配置）'],
+    ['GET', '/api/backup/export-all', '导出全量数据包 zip（一致性快照 + 模板 + 品牌 + 特化配置）', 'admin'],
     ['POST', '/api/backup/import-all', '导入全量数据包 zip（先自动备份当前库）', 'admin'],
     ['POST', '/api/backup/restore-db', '上传数据库文件(.db)恢复数据（事务内整库覆盖，失败自动回滚）', 'admin'],
     ['POST', '/api/backup/restore', '用服务器上已有的备份文件恢复（备份名来自 /api/backup/auto）', 'admin'],
     ['GET', '/api/backup/auto', '自动备份配置与已生成备份文件列表（含各次操作前留存）'],
     ['POST', '/api/backup/auto/run', '立即执行一次自动备份（生成完整数据包 zip）', 'admin'],
-    ['GET', '/api/backup/auto/file/:name', '下载某个备份文件'],
+    ['GET', '/api/backup/auto/file/:name', '下载某个备份文件', 'admin'],
     ['GET', '/api/desktop/info', '桌面运行信息：数据目录（含来源） / 监听 / 自启方式'],
     ['POST', '/api/desktop/autostart', '设置开机自启（body: {enabled:true|false}；安装版写入 Windows 服务启动类型）', 'admin'],
     ['POST', '/api/desktop/listen', '设置监听地址 / 端口（安装版同时写入运行配置）', 'admin'],
@@ -2121,7 +2135,7 @@ const API_DOC_GROUPS = [
     ['GET', '/api/fs/browse', '服务端目录浏览（桌面版选文件夹用）', 'admin'],
   ] },
   { name: '邮件提醒 / 文档 / 搜索 / 品牌', hint: '邮件通知与漏发补发、站内文档站、全局搜索、Logo 与登录背景', items: [
-    ['GET', '/api/mail/config', '读取邮件配置、提醒规则与内容模板'],
+    ['GET', '/api/mail/config', '读取邮件配置、提醒规则与内容模板（SMTP 口令以掩码返回）'],
     ['POST', '/api/mail/config', '保存邮件配置与提醒规则 / 间隔 / 到期档位 / 内容模板', 'admin'],
     ['POST', '/api/mail/preview', '预览邮件模板效果（示例数据，不发送）', 'admin'],
     ['POST', '/api/mail/test', '发送测试邮件（按当前内容模板渲染）', 'admin'],
@@ -2776,12 +2790,14 @@ app.post('/api/export/preview-table', asy(async (req, res) => {
 
 app.get('/api/templates', wrap((req, res) => ok(res, templateList())));
 app.post('/api/templates/:key/reset', asy(async (req, res) => {
+  if (!needAdmin(req, res)) return;
   const key = req.params.key;
   if (!DOC_META[key]) throw new Error('模板类型不存在');
   await buildDefaultTemplate(key);
   ok(res, templateList());
 }));
 app.post('/api/templates/:key/upload', asy(async (req, res) => {
+  if (!needAdmin(req, res)) return;
   const key = req.params.key;
   if (!DOC_META[key]) throw new Error('模板类型不存在');
   const up = await new Promise((resolve, reject) => upload.single('file')(req, res, e => (e ? reject(e) : resolve(req.file))));
@@ -3223,7 +3239,7 @@ app.post('/api/export/preview', asy(async (req, res) => {
 }));
 
 
-app.get('/api/settings', wrap((req, res) => ok(res, settingsObj())));
+app.get('/api/settings', wrap((req, res) => { if (!needAdmin(req, res)) return; ok(res, settingsObj()); }));
 app.post('/api/settings', wrap((req, res) => {
   if (!needAdmin(req, res)) return;
   ok(res, saveSettingsAll(req.body));
@@ -3378,6 +3394,7 @@ function dbHasContent() {
     .some(t => { try { return sget(`SELECT COUNT(*) AS c FROM ${t}`).c > 0; } catch { return false; } });
 }
 app.post('/api/seed', wrap((req, res) => {
+  if (!needAdmin(req, res)) return;
   if (dbHasContent()) throw new Error('当前已存在数据，为避免与演示数据混淆，禁止重复写入演示物资');
   const demo = [
     { sku_code: 'M-0001', name: 'USB-C 数据线', spec: '1m 白色', unit: '根', sn_managed: 0, location: '主仓' },
@@ -3403,6 +3420,7 @@ app.get('/api/demo-state', wrap((req, res) => {
 }));
 
 app.post('/api/demo/clear', wrap((req, res) => {
+  if (!needAdmin(req, res)) return;
   const ph = DEMO_SKUS.map(() => '?').join(',');
   const ids = sall(`SELECT id FROM skus WHERE sku_code IN (${ph})`, ...DEMO_SKUS).map(r => r.id);
   let removed = 0, kept = 0;
@@ -3458,6 +3476,7 @@ app.delete('/api/drafts/:id', wrap((req, res) => {
 
 
 app.get('/api/backup', wrap((req, res) => {
+  if (!needAdmin(req, res)) return;
   const name = `thingsmanager_backup_${today().replace(/-/g, '')}.db`;
   const tmp = path.join(os.tmpdir(), `thm_dl_${process.pid}_${Date.now()}.db`);
   try {
@@ -3466,6 +3485,7 @@ app.get('/api/backup', wrap((req, res) => {
   } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
 }));
 app.post('/api/admin/reset', wrap((req, res) => {
+  if (!needAdmin(req, res)) return;
   const r = req.body || {};
   tx(() => {
     db.exec('DELETE FROM serial_numbers; DELETE FROM document_lines; DELETE FROM documents;');
@@ -3531,7 +3551,7 @@ async function buildFullPackage(opt = {}) {
 
 
 app.get('/api/backup/export-all', asy(async (req, res) => {
-  if (!needLogin(req, res)) return;
+  if (!needAdmin(req, res)) return;
   const buf = await buildFullPackage();
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent('thingsmanager_full_' + todayStamp() + '.zip')}`);
@@ -3732,6 +3752,7 @@ app.post('/api/backup/auto/run', asy(async (req, res) => {
   ok(res, r);
 }));
 app.get('/api/backup/auto/file/:name', (req, res) => {
+  if (!needAdmin(req, res)) return;
   const name = String(req.params.name || '');
   if (!BACKUP_NAME_RE.test(name)) return res.status(400).json({ ok: false, error: '文件名不合法' });
   const p = path.join(BACKUP_DIR, name);
@@ -4461,12 +4482,36 @@ function flowById(id) { return sget('SELECT * FROM flows WHERE id=?', id); }
 function flowBySrc(key) { return key ? sget('SELECT * FROM flows WHERE src_key=?', key) : null; }
 function touchFlow(id) { if (id) db.prepare('UPDATE flows SET updated_at=? WHERE id=?').run(now(), id); }
 
+function findLastOutDocId(skuId, sn) {
+  const rows = sall("SELECT dl.doc_id AS doc_id, dl.sn AS sn FROM document_lines dl JOIN documents d ON d.id=dl.doc_id WHERE dl.sku_id=? AND d.type='out' AND dl.sn LIKE ? ORDER BY dl.doc_id DESC", skuId, '%' + String(sn || '').replace(/[%_]/g, '') + '%');
+  for (const r of rows) if (String(r.sn || '').split(/\r?\n/).map(x => x.trim()).includes(String(sn))) return r.doc_id;
+  return null;
+}
+
 function revokeLocalDoc(id) {
   const doc = sget('SELECT * FROM documents WHERE id=?', id);
   if (!doc) return null;
   tx(() => {
-    db.prepare('DELETE FROM serial_numbers WHERE in_doc_id=?').run(id);
-    db.prepare("UPDATE serial_numbers SET status='in', out_doc_id=NULL, out_at=NULL, remark='' WHERE out_doc_id=?").run(id);
+    
+    
+    
+    
+    const inRows = sall('SELECT * FROM serial_numbers WHERE in_doc_id=?', id);
+    const goneOut = inRows.filter(r => r.status !== 'in');
+    if (goneOut.length) throw new Error('本单入库的序列号已出库，请先撤回对应出库单：' + goneOut.slice(0, 8).map(r => r.sn).join('、') + (goneOut.length > 8 ? ' 等' : ''));
+    const REUSE_REMARK = new Set(['退回入库', '借入', '还入本库']);
+    for (const r of inRows) {
+      const reused = r.prev_out_doc_id || REUSE_REMARK.has(String(r.remark || '').trim());
+      if (reused) {
+        const prevDoc = r.prev_out_doc_id || findLastOutDocId(r.sku_id, r.sn);
+        db.prepare("UPDATE serial_numbers SET status='out', in_doc_id=NULL, in_at=NULL, out_doc_id=?, out_at=?, remark='', prev_out_doc_id=NULL, prev_out_at=NULL WHERE id=?")
+          .run(prevDoc || null, r.prev_out_at || null, r.id);
+      } else {
+        db.prepare('DELETE FROM serial_numbers WHERE id=?').run(r.id);
+      }
+    }
+    
+    db.prepare("UPDATE serial_numbers SET status='in', out_doc_id=NULL, out_at=NULL, remark='' WHERE out_doc_id=? AND status='out'").run(id);
     db.prepare('DELETE FROM document_lines WHERE doc_id=?').run(id);
     db.prepare('DELETE FROM documents WHERE id=?').run(id);
   });
@@ -4625,9 +4670,16 @@ app.post('/api/flows/confirm', asy(async (req, res) => {
   const pl = JSON.parse(f.payload || '{}');
   const localType = pl.type === 'out' ? 'in' : 'out';
   const lines = flowLinesFromPayload(pl);
-  const doc = createDoc({ type: localType, party: (pl.party || '').trim(), operator: (pl.operator || '').trim() || getSetting('default_operator', ''), location: (pl.location || '').trim() || getSetting('default_location', ''), remark: ('跨库流转·来自 ' + (f.peer_name || '对端仓库') + (pl.doc_no ? ' · 源单 ' + pl.doc_no : '')) + ((pl.remark || '').trim() ? ' · ' + pl.remark : ''), lines });
-  db.prepare("UPDATE flows SET status='confirmed', doc_id=?, doc_no=?, note='已人工确认并生成 ' + ? + ' 单 ' + ? WHERE id=?")
-    .run(doc.id, doc.doc_no, DOC_META[localType].label, doc.doc_no, f.id);
+  
+  
+  let doc = null;
+  tx(() => {
+    const claimed = db.prepare("UPDATE flows SET status='confirming' WHERE id=? AND status='pending'").run(f.id);
+    if (!claimed.changes) throw new Error('该流转已被处理，请刷新列表后查看');
+    doc = createDocCore({ type: localType, party: (pl.party || '').trim(), operator: (pl.operator || '').trim() || getSetting('default_operator', ''), location: (pl.location || '').trim() || getSetting('default_location', ''), remark: ('跨库流转·来自 ' + (f.peer_name || '对端仓库') + (pl.doc_no ? ' · 源单 ' + pl.doc_no : '')) + ((pl.remark || '').trim() ? ' · ' + pl.remark : ''), lines });
+    db.prepare("UPDATE flows SET status='confirmed', doc_id=?, doc_no=?, note='已人工确认并生成 ' + ? + ' 单 ' + ? WHERE id=?")
+      .run(doc.id, doc.doc_no, DOC_META[localType].label, doc.doc_no, f.id);
+  });
   touchFlow(f.id);
   let syncNote = '';
   try { await ackSource(f, 'confirmed', doc.doc_no, '已确认入账'); } catch (e) { syncNote = e.message; }
@@ -4667,14 +4719,21 @@ app.post('/api/flows/retract-deny', asy(async (req, res) => {
 
 
 
-function findCjkFont() {
-  const cand = ['C:\\Windows\\Fonts\\Deng.ttf', 'C:\\Windows\\Fonts\\simhei.ttf', 'C:\\Windows\\Fonts\\simsun.ttf', 'C:\\Windows\\Fonts\\msyh.ttf', 'C:\\Windows\\Fonts\\AlibabaPuHuiTi-3-55-Regular.otf', 'C:\\Windows\\Fonts\\HYZhongHeiTi-197.ttf'];
-  for (const f of cand) if (fs.existsSync(f)) return f;
-  try {
-    const hit = fs.readdirSync('C:\\Windows\\Fonts').find(n => /\.(ttf|otf)$/i.test(n) && /(Deng|simhei|simsun|yahei|yaheiui|noto|puihuiti|中黑)/i.test(n));
-    if (hit) return 'C:\\Windows\\Fonts\\' + hit;
-  } catch {}
-  throw new Error('未找到可用中文字体，无法生成 PDF（请安装如微软雅黑/等线等中文字体）');
+
+
+
+
+const BUNDLED_FONT_DIR = path.join(STATIC_DIR, 'font');
+const BUNDLED_CJK_FONT_LIST = ['Deng.ttf', 'simhei.ttf', 'simsun.ttf', 'msyh.ttf', 'msyh.ttc', 'AlibabaPuHuiTi-3-55-Regular.otf', 'HYZhongHeiTi-197.ttf'];
+const CJK_FONT_NOT_FOUND = '程序自带的字体文件缺失：' + BUNDLED_FONT_DIR + ' 下未找到任何中文字体（应至少有：' + BUNDLED_CJK_FONT_LIST.join(' / ') + ' 之一）。PDF 导出与模板预览需要它，请从发布包/安装目录恢复该目录后重启服务。';
+let CJK_FONT_CACHE;   
+function findCjkFont(force) {
+  if (CJK_FONT_CACHE !== undefined && !force) return CJK_FONT_CACHE;
+  for (const name of BUNDLED_CJK_FONT_LIST) {
+    const f = path.join(BUNDLED_FONT_DIR, name);
+    if (fs.existsSync(f)) return (CJK_FONT_CACHE = f);
+  }
+  throw new Error(CJK_FONT_NOT_FOUND);
 }
 const CJK_FONT = (() => { try { return findCjkFont(); } catch { return null; } })();
 function docImportPayload(doc, lines) {
@@ -4809,6 +4868,8 @@ function renderDocPdfCore(docLike, rows, opt) {
       if (qrBuf) {
         dd.image(qrBuf, PW - MR - 74, 36, { width: 72, height: 72 });
         dd.font('cjk').fontSize(7).fillColor('#888').text('扫此码可导入本单', PW - MR - 74, 110, { width: 74, align: 'center' });
+      } else if (o.qrSkipped) {
+        dd.font('cjk').fontSize(7).fillColor('#888').text('明细过多，未生成二维码', PW - MR - 74, 54, { width: 74, align: 'center' });
       }
       
       dd.fontSize(10).fillColor('#111');
@@ -4901,7 +4962,10 @@ function loanSignItems(doc) {
 }
 function renderDocPdf(doc, lines) {
   const pl = docImportPayload(doc, lines);
-  return renderDocPdfCore(doc, fmtPdfRows(doc, lines), { qr: payloadEncode(pl), signs: loanSignItems(doc) });
+  const payload = payloadEncode(pl);
+  
+  const canQr = qrCapacity(payload).ok;
+  return renderDocPdfCore(doc, fmtPdfRows(doc, lines), { qr: canQr ? payload : null, qrSkipped: !canQr, signs: loanSignItems(doc) });
 }
 app.get('/api/export/docs/:id/pdf', asy(async (req, res) => {
   const doc = sget('SELECT * FROM documents WHERE id=?', Number(req.params.id));
@@ -5197,28 +5261,34 @@ app.post('/api/import/opening-xlsx', asy(async (req, res) => {
 function openingImportRollback(docId) {
   const rec = sget('SELECT * FROM opening_imports WHERE doc_id=?', docId);
   if (!rec) return { skus: 0, cats: 0, locs: 0 };
-  db.prepare('DELETE FROM opening_imports WHERE doc_id=?').run(docId);
   let skus = 0, cats = 0, locs = 0;
-  try {
-    const skuIds = JSON.parse(rec.sku_ids || '[]');
-    const catIds = JSON.parse(rec.cat_ids || '[]');
-    const locIds = JSON.parse(rec.loc_ids || '[]');
-    for (const id of skuIds) {
+  const ids = s => { try { const a = JSON.parse(s || '[]'); return Array.isArray(a) ? a.map(Number).filter(Boolean) : []; } catch { return []; } };
+  
+  tx(() => {
+    for (const id of ids(rec.sku_ids)) {
+      
       const stillUsed = sget('SELECT 1 AS x FROM document_lines WHERE sku_id=? LIMIT 1', id)
         || sget('SELECT 1 AS x FROM serial_numbers WHERE sku_id=? LIMIT 1', id)
-        || sget('SELECT 1 AS x FROM loans WHERE sku_id=? LIMIT 1', id);
-      if (!stillUsed) { db.prepare('DELETE FROM skus WHERE id=?').run(id); skus++; }
-      
+        || sget('SELECT 1 AS x FROM loans WHERE sku_id=? LIMIT 1', id)
+        || sget('SELECT 1 AS x FROM medicines WHERE sku_id=? LIMIT 1', id)
+        || sget('SELECT 1 AS x FROM damaged_items WHERE sku_id=? LIMIT 1', id);
+      if (stillUsed) continue;
+      try { skus += db.prepare('DELETE FROM skus WHERE id=?').run(id).changes; } catch {}
     }
-    for (const id of catIds) {
-      const used = sget('SELECT 1 AS x FROM skus WHERE category_id=? LIMIT 1', id);
-      if (!used) { db.prepare('DELETE FROM categories WHERE id=?').run(id); cats++; }
+    for (const id of ids(rec.cat_ids)) {
+      const used = sget('SELECT 1 AS x FROM skus WHERE category_id=? LIMIT 1', id)
+        || sget('SELECT 1 AS x FROM office_items WHERE category_id=? LIMIT 1', id);
+      if (used) continue;
+      try { cats += db.prepare('DELETE FROM categories WHERE id=?').run(id).changes; } catch {}
     }
-    for (const id of locIds) {
-      const used = sget('SELECT 1 AS x FROM skus WHERE location_id=? LIMIT 1', id);
-      if (!used) { try { db.prepare('DELETE FROM locations WHERE id=? AND parent_id IS NULL').run(id); locs++; } catch {} }
+    for (const id of ids(rec.loc_ids)) {
+      const used = sget('SELECT 1 AS x FROM skus WHERE location_id=? LIMIT 1', id)
+        || sget('SELECT 1 AS x FROM locations WHERE parent_id=? LIMIT 1', id);
+      if (used) continue;
+      try { locs += db.prepare('DELETE FROM locations WHERE id=?').run(id).changes; } catch {}
     }
-  } catch {}
+    db.prepare('DELETE FROM opening_imports WHERE doc_id=?').run(docId);
+  });
   return { skus, cats, locs };
 }
 app.post('/api/import/opening-xlsx/confirm', wrap((req, res) => {
@@ -6233,7 +6303,7 @@ function createLoanRecord(b, kind) {
             const ex = sget('SELECT id, status FROM serial_numbers WHERE sku_id=? AND sn=?', L.sku.id, sn);
             if (ex) {
               if (ex.status !== 'out') throw new Error(`【${L.sku.sku_code}】SN ${sn} 已在库，不能重复借入`);
-              db.prepare("UPDATE serial_numbers SET status='in', in_doc_id=?, out_doc_id=NULL, in_at=?, out_at=NULL, remark='借入' WHERE id=?").run(docId, now(), ex.id);
+              db.prepare("UPDATE serial_numbers SET status='in', in_doc_id=?, out_doc_id=NULL, in_at=?, out_at=NULL, remark='借入', prev_out_doc_id=out_doc_id, prev_out_at=out_at WHERE id=?").run(docId, now(), ex.id);
             } else iSn.run(L.sku.id, sn, 'in', docId, null, now(), null, '借入');
           } else {
             const ex = sget("SELECT * FROM serial_numbers WHERE sku_id=? AND sn=? AND status='in'", L.sku.id, sn);
@@ -6294,7 +6364,7 @@ app.post('/api/loans/return', wrap((req, res) => {
           for (const sn of g.sns) {
             const ex = sget("SELECT * FROM serial_numbers WHERE sku_id=? AND sn=? AND status='out'", g.sku_id, sn);
             if (!ex) throw new Error(`【${sku.sku_code}】SN ${sn} 当前不是“已借出/已出库”状态，无法还入`);
-            db.prepare("UPDATE serial_numbers SET status='in', in_doc_id=?, out_doc_id=NULL, in_at=?, out_at=NULL, remark='还入本库' WHERE id=?").run(docId, now(), ex.id);
+            db.prepare("UPDATE serial_numbers SET status='in', in_doc_id=?, out_doc_id=NULL, in_at=?, out_at=NULL, remark='还入本库', prev_out_doc_id=out_doc_id, prev_out_at=out_at WHERE id=?").run(docId, now(), ex.id);
           }
           iLine.run(docId, sku.id, sku.sku_code, sku.name, sku.spec, sku.unit, 0, 0, g.sns.length, g.sns.join('\n'), '还入', sku.location || '');
         } else {
@@ -6463,12 +6533,17 @@ function mailConf() {
   return {
     enable: g('mail_enable') === '1', host: g('mail_host'), port,
     secure: g('mail_secure') === '1' || port === 465,
+    
+    tls_verify: g('mail_tls_verify') !== '0',
     user: g('mail_user'), pass: g('mail_pass'), from: g('mail_from'), to: g('mail_to'),
     remind_enable: g('mail_remind_enable') === '1', remind_hour: rh, remind_interval: ri, remind_date: g('mail_remind_date'),
     due_enable: g('mail_due_enable') === '1', due_leads: String(g('mail_due_leads') || '90,30,15,7,3,1'),
     tpl: mailTplAll(), tpl_default: MAIL_TPL_DEF, tpl_help: MAIL_TPL_HELP,
   };
 }
+
+const MAIL_PASS_MASK = '••••••';
+function mailConfPublic() { const c = mailConf(); const has = !!c.pass; return { ...c, pass: has ? MAIL_PASS_MASK : '', pass_set: has }; }
 async function sendMailNow(subject, html) {
   const cfg = mailConf();
   if (!cfg.enable) throw new Error('邮件通知未启用，请在 系统设置 → 邮件通知 打开开关');
@@ -6478,7 +6553,8 @@ async function sendMailNow(subject, html) {
   if (!to.length) throw new Error('收件人邮箱未配置');
   const from = cfg.from || cfg.user;
   if (!/^[^@\s]+@[^@\s]+$/.test(from)) throw new Error('发件邮箱无效：' + from);
-  const tr = nodemailer.createTransport({ host: cfg.host, port: cfg.port, secure: cfg.secure, auth: { user: cfg.user, pass: cfg.pass }, tls: { rejectUnauthorized: false } });
+  
+  const tr = nodemailer.createTransport({ host: cfg.host, port: cfg.port, secure: cfg.secure, auth: { user: cfg.user, pass: cfg.pass }, tls: { rejectUnauthorized: cfg.tls_verify !== false } });
   return tr.sendMail({ from: `"${getSetting('instance_name', '') || '仓库管理'}" <${from}>`, to: to.join(', '), subject, html });
 }
 
@@ -6676,14 +6752,19 @@ app.post('/api/mail/due/run', asy(async (req, res) => {
   const r = await processDueNow('manual');
   ok(res, r);
 }));
-app.get('/api/mail/config', wrap((req, res) => ok(res, mailConf())));
+app.get('/api/mail/config', wrap((req, res) => ok(res, mailConfPublic())));
 app.post('/api/mail/config', wrap((req, res) => {
   if (!needAdmin(req, res)) return;
   const b = req.body || {};
-  for (const k of ['mail_enable', 'mail_host', 'mail_port', 'mail_secure', 'mail_user', 'mail_pass', 'mail_from', 'mail_to', 'mail_remind_enable', 'mail_remind_hour', 'mail_interval', 'mail_due_enable', 'mail_due_leads', 'mail_tpl_title', 'mail_tpl_intro', 'mail_tpl_outro', 'mail_tpl_sign']) if (typeof b[k] === 'string') setSetting(k, b[k].replace(/\r\n/g, '\n').trim());
+  for (const k of ['mail_enable', 'mail_host', 'mail_port', 'mail_secure', 'mail_user', 'mail_pass', 'mail_from', 'mail_to', 'mail_remind_enable', 'mail_remind_hour', 'mail_interval', 'mail_due_enable', 'mail_due_leads', 'mail_tpl_title', 'mail_tpl_intro', 'mail_tpl_outro', 'mail_tpl_sign', 'mail_tls_verify']) {
+    if (typeof b[k] !== 'string') continue;
+    if (k === 'mail_pass' && b[k] === MAIL_PASS_MASK) continue;   
+    if (k === 'mail_tls_verify' && !['0', '1'].includes(b[k])) continue;
+    setSetting(k, b[k].replace(/\r\n/g, '\n').trim());
+  }
   
   if (getSetting('mail_enable', '') === '1' && getSetting('mail_remind_enable', '') === '1' && !getSetting('mail_first_enabled', '')) setSetting('mail_first_enabled', today());
-  ok(res, mailConf());
+  ok(res, mailConfPublic());
 }));
 
 function mailSample(kind, tpl) {

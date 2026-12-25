@@ -62,38 +62,57 @@ chk(!!members['data.tar.gz'], 'ar 含 data.tar.gz');
 chk(members['debian-binary'] && members['debian-binary'].toString() === '2.0\n', 'debian-binary 内容为 2.0', members['debian-binary'] && members['debian-binary'].toString().trim());
 
 
-function readTar(buf) {
+function readTar(buf, meta) {
     const out = {};
-    let p = 0, pending = null;
+    let p = 0, pendingLong = null, pax = null;
+    const NUL = String.fromCharCode(0);
     while (p + 512 <= buf.length) {
         const h = buf.subarray(p, p + 512);
         if (h.every(b => b === 0)) break;
-        const str = (o, l) => h.subarray(o, o + l).toString('utf8').replace(/\0.*$/, '');
-        const octv = (o, l) => parseInt(h.subarray(o, o + l).toString('utf8').replace(/[\0 ]/g, '') || '0', 8);
+        const str = (o, l) => { const t = h.subarray(o, o + l).toString("utf8"); const k = t.indexOf(NUL); return k >= 0 ? t.slice(0, k) : t; };
+        const octv = (o, l) => parseInt(h.subarray(o, o + l).toString("utf8").split(NUL).join("").split(" ").join("") || "0", 8);
         const size = octv(124, 12);
         const type = String.fromCharCode(h[156]);
         const prefix = str(345, 155);
         let name = str(0, 100);
-        if (prefix) name = prefix + '/' + name;
+        if (prefix) name = prefix + "/" + name;
         const content = buf.subarray(p + 512, p + 512 + size);
-        if (type === 'x') {                        
-            pending = {};
-            for (const rec of content.toString('utf8').split('\n')) {
-                const m = rec.match(/^\d+ ([^=]+)=(.*)$/);
-                if (m) pending[m[1]] = m[2];
+        if (type === "L") {
+            pendingLong = content.toString("utf8").split(NUL).join("");
+        } else if (type === "x") {
+            if (meta) meta.pax = (meta.pax || 0) + 1;
+            pax = {};
+            for (const rec of content.toString("utf8").split(String.fromCharCode(10))) {
+                const m = rec.match(/^[0-9]+ ([^=]+)=(.*)$/);
+                if (m) pax[m[1]] = m[2];
             }
-        } else if (type !== 'g') {
-            
-            const real = (pending && pending.path ? pending.path : name).replace(/^\.\//, '').replace(/\/+$/, '');
+        } else if (type !== "g") {
+            const full = (pax && pax.path) ? pax.path : (pendingLong || name);
+            let real = full;
+            while (real.startsWith("./")) real = real.slice(2);
+            while (real.endsWith("/")) real = real.slice(0, -1);
             out[real] = { mode: octv(100, 8), size, type, content };
-            pending = null;
+            if (meta && Array.isArray(meta.order)) meta.order.push([real, type]);
+            pendingLong = null;
+            pax = null;
         }
         p += 512 + Math.ceil(size / 512) * 512;
     }
     return out;
 }
 const ctrl = readTar(zlib.gunzipSync(members['control.tar.gz']));
-const data = readTar(zlib.gunzipSync(members['data.tar.gz']));
+const dataMeta = { order: [], pax: 0 };
+const data = readTar(zlib.gunzipSync(members['data.tar.gz']), dataMeta);
+chk(dataMeta.pax === 0, 'data.tar.gz 不含 PAX 扩展头（dpkg 不支持）', dataMeta.pax);
+(function () {
+    const have = new Set(); const bad = [];
+    for (const [real, type] of dataMeta.order) {
+        if (type === '5') { have.add(real); continue; }
+        const parent = real.includes('/') ? real.slice(0, real.lastIndexOf('/')) : '';
+        if (parent && !have.has(parent)) bad.push(real);
+    }
+    chk(bad.length === 0, 'data.tar.gz 解包顺序正确（父目录均先于子项）', bad.slice(0, 3));
+})();
 
 
 const controlTxt = ctrl['control'] ? ctrl['control'].content.toString('utf8') : '';

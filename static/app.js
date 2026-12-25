@@ -43,6 +43,9 @@ async function api(url, opt = {}) {
   const t = await r.text();
   let j = null; try { j = JSON.parse(t); } catch {  }
   if (!r.ok) { const m = (j && j.error) || t || ('HTTP ' + r.status); const e = new Error(m); e.status = r.status; throw e; }
+  
+  const _m = String(opt.method || 'GET').toUpperCase();
+  if (_m !== 'GET' && _m !== 'HEAD') invalidateViewCache();
   return j ? j.data : null;
 }
 async function download(url, name) {
@@ -750,6 +753,8 @@ const NO_CACHE_VIEWS = new Set(['dashboard', 'settings']);
 const VIEW_CACHE = new Map();   
 let curViewKey = null;
 const isCacheable = view => !NO_CACHE_VIEWS.has(view);
+
+function invalidateViewCache() { try { VIEW_CACHE.clear(); } catch {  } }
 function viewCacheKey(view, param) {
   if (!param) return view;
   const qs = [];
@@ -2440,6 +2445,7 @@ async function ioExport(v, data, preview) {
         const t = await res.text(); let j; try { j = JSON.parse(t); } catch {}
         if (!res.ok) throw new Error((j && j.error) || t);
         const docNo = j.data.doc.doc_no, docId = j.data.doc.id;
+        invalidateViewCache();   
         const ad = activeDraft; activeDraft = null;
         if (ad && ad.kind === 'io') { try { await api('/api/drafts/' + ad.id, { method: 'DELETE' }); } catch {} }
         io.lines = [];
@@ -3669,6 +3675,7 @@ async function renderCount(v, param) {
         out = j.data;
       } finally { hide(); }
       toast(`盘点单 ${out.doc.doc_no} 已提交并按明细更新库存`);
+      invalidateViewCache();   
       const ad2 = activeDraft; activeDraft = null;
       if (ad2 && ad2.kind === 'count') { try { await api('/api/drafts/' + ad2.id, { method: 'DELETE' }); } catch {} }
       state.skus = []; allSkusCache = null; show('count', undefined, { force: true });
@@ -3856,7 +3863,7 @@ async function renderFlows(v) {
     } catch (e) { toast(e.message, 'err'); }
   };
   const flNew = $('#fl-new', v); if (flNew) flNew.onclick = startFlowOutDoc;
-  [['fl-body-s', false], ['fl-body-r', true]].forEach(([id, rv]) => {
+  [['#fl-body-s', false], ['#fl-body-r', true]].forEach(([id, rv]) => {
     const tb = $(id, v); if (!tb) return;
     const on = e => {
       const b = e.target.closest('button[data-act]'); if (!b) return;
@@ -4084,7 +4091,7 @@ const ABOUT_CFG = {
     started: '2026-09',
     
     tokensEstimate: '1,181,464,440 tokens',
-    milestone: 'V0.0.0 → V0.12.0',
+    milestone: 'V0.0.0 → V0.12.1',
   },
 };
 
@@ -5273,7 +5280,7 @@ function desktopBody(body) {
 function mailBody(body) {
   const a = state.auth || {};
   const isAdminLogged = a.mode === 'login' ? !!(a.current && a.current.role === 'admin') : true; 
-  const cfg = { enable: '0', host: '', port: '465', secure: '1', user: '', pass: '', from: '', to: '', remind_enable: false, remind_hour: 9, remind_interval: 1, due_enable: false, due_leads: '90,30,15,7,3,1', tpl: null, tpl_default: null };
+  const cfg = { enable: '0', host: '', port: '465', secure: '1', tls_verify: true, user: '', pass: '', from: '', to: '', remind_enable: false, remind_hour: 9, remind_interval: 1, due_enable: false, due_leads: '90,30,15,7,3,1', tpl: null, tpl_default: null };
   const TR = { schedule: '定时', boot: '启动补发', due: '档位', manual: '手动', resend: '手工补发' };
   const ST = { sent: ['green', '已发送'], empty: ['blue', '已检查·无内容'], failed: ['red', '发送失败'] };
   const paintLogs = async () => {
@@ -5298,7 +5305,7 @@ function mailBody(body) {
   const save = async () => {
     try {
       await safeRun(() => api('/api/mail/config', { method: 'POST', body: JSON.stringify({
-        mail_enable: $('#ml-enable', body).checked ? '1' : '0', mail_host: $('#ml-host', body).value.trim(), mail_port: $('#ml-port', body).value.trim(), mail_secure: $('#ml-secure', body).checked ? '1' : '0',
+        mail_enable: $('#ml-enable', body).checked ? '1' : '0', mail_host: $('#ml-host', body).value.trim(), mail_port: $('#ml-port', body).value.trim(), mail_secure: $('#ml-secure', body).checked ? '1' : '0', mail_tls_verify: ($('#ml-tls-verify', body) && !$('#ml-tls-verify', body).checked) ? '0' : '1',
         mail_user: $('#ml-user', body).value.trim(), mail_pass: $('#ml-pass', body).value, mail_from: $('#ml-from', body).value.trim(), mail_to: $('#ml-to', body).value.trim(),
         mail_remind_enable: $('#ml-r-enable', body).checked ? '1' : '0', mail_remind_hour: $('#ml-r-hour', body).value, mail_interval: $('#ml-r-interval', body).value,
         mail_due_enable: ($('#ml-d-enable', body) ? ($('#ml-d-enable', body).checked ? '1' : '0') : '0'), mail_due_leads: [...document.querySelectorAll('#ml-d-leads input[data-lead]:checked')].map(x => x.dataset.lead).join(',') || '90',
@@ -5314,7 +5321,7 @@ function mailBody(body) {
     paintLogs();
   };
   const paint = c => {
-    cfg.enable = c.enable ? '1' : '0'; cfg.host = c.host || ''; cfg.port = String(c.port || 465); cfg.secure = c.secure ? '1' : '0'; cfg.user = c.user || ''; cfg.pass = c.pass || ''; cfg.from = c.from || ''; cfg.to = c.to || '';
+    cfg.enable = c.enable ? '1' : '0'; cfg.host = c.host || ''; cfg.port = String(c.port || 465); cfg.secure = c.secure ? '1' : '0'; cfg.tls_verify = !(c.tls_verify === false || c.tls_verify === '0'); cfg.user = c.user || ''; cfg.pass = c.pass || ''; cfg.from = c.from || ''; cfg.to = c.to || '';
     cfg.remind_enable = !!c.remind_enable; cfg.remind_hour = (c.remind_hour === undefined ? 9 : Number(c.remind_hour)) || 0; cfg.remind_interval = [1, 3, 7, 15, 30, 90].includes(Number(c.remind_interval)) ? Number(c.remind_interval) : 1;
     cfg.due_enable = !!c.due_enable; cfg.due_leads = c.due_leads || '90,30,15,7,3,1';
     cfg.tpl_default = c.tpl_default || {}; cfg.tpl = c.tpl || {};
@@ -5328,6 +5335,7 @@ function mailBody(body) {
         <label class="field"><span class="lab">端口</span><input class="input" id="ml-port" type="number" value="${esc(cfg.port)}"></label>
       </div>
       <label class="check" style="margin-bottom:8px"><input type="checkbox" id="ml-secure" ${cfg.secure === '1' ? 'checked' : ''}> SSL/TLS 加密连接（465 端口勾选；587 端口通常取消勾选，用 STARTTLS）</label>
+      <label class="check" style="margin-bottom:8px"><input type="checkbox" id="ml-tls-verify" ${cfg.tls_verify ? 'checked' : ''}> 校验 SMTP 服务器证书（默认开启；自签名 / 内网邮件服务器连不上时可关闭）</label>
       <div class="split">
         <label class="field"><span class="lab">账号</span><input class="input" id="ml-user" value="${esc(cfg.user)}" placeholder="完整邮箱或授权码账号"></label>
         <label class="field"><span class="lab">密码 / 授权码</span><input class="input" id="ml-pass" type="password" value="${esc(cfg.pass)}" placeholder="QQ/163 等常用“授权码”"></label>
@@ -7087,6 +7095,16 @@ function globalSearchInit() {
 
 
 const CHANGELOG = [
+  {
+    ver: '0.12.1', title: '跨库流转按钮修复、数据刷新与 PDF 导出修复、安全加固', date: '2026-12',
+    items: [
+      '修复<b>跨库流转</b>页面上「人工确认入账 / 拒绝 / 同意撤销 / 拒绝撤销 / 重发 / 撤销」按钮点了没反应的问题。',
+      '修复<b>数据刷新不及时</b>：做完出入库 / 盘库 / 保存等操作后，切回之前打开过的页面（如「库存 & 清单」「物资管理」「SN 管理」）会看到操作前的旧数据；现在任何变更后各页面都会重新加载最新数据。',
+      '修复行数很多的单据<b>无法导出 PDF</b>（单据二维码容量放不下时整份 PDF 都导不出）：现在会自动省略二维码、照常导出并打印。',
+      '程序<b>自带中文字体</b>：PDF 导出与模板效果预览开箱可用，不再依赖系统字体（Linux / 服务器无需另装中文字体）。',
+      '<b>安全加固</b>：数据备份与恢复、模板上传 / 重置、设置修改等管理操作统一要求管理员账号；邮件通知里的邮箱密码不再明文回显；发送邮件时默认校验邮件服务器证书（自签名 / 内网服务器可在邮件设置里关闭校验）。',
+    ],
+  },
   {
     ver: '0.12.0', title: '匿名部署统计、专项台账逐项开关、单位简写联想、分配单号（模板预备）', date: '2026-11',
     items: [

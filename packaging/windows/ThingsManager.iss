@@ -9,10 +9,10 @@
 #define MyAppName "ThingsManager"
 #define MyPublisher "橙子木"
 #ifndef MyAppVer
-#define MyAppVer "0.12.0"
+#define MyAppVer "0.12.1"
 #endif
 #ifndef VerInfoVersion
-#define VerInfoVersion "0.12.0.0"
+#define VerInfoVersion "0.12.1.0"
 #endif
 #ifndef MyArch
 #define MyArch "x64"
@@ -127,6 +127,7 @@ var
   StatsCheck: TNewCheckBox;
   StatsBtn: TNewButton;
   StatsFirstInstall: Boolean;
+  StatsInitChecked: Boolean;
   StatsPageShown: Boolean;
 
 function THMRunCapture(const CmdLine: String; var OutText: AnsiString): Integer;
@@ -279,11 +280,26 @@ begin
     mbInformation, MB_OK);
 end;
 
+function THMStatsFirstInstall: Boolean;
+var
+  Dir: String;
+begin
+  // 注意：{app} 常量在 InitializeWizard 期间尚未初始化（在那里 ExpandConstant('{app}') 会弹
+  // "An attempt was made to expand the 'app' constant before it was initialized"）。
+  // 所以「是否首次安装」延迟到向导判定页面时再算，并用 WizardDirValue（向导里选择的目标目录，
+  // 未选目录时返回默认目录；不会因 {app} 未初始化而报错）。
+  if not StatsInitChecked then
+  begin
+    Dir := WizardDirValue;
+    StatsFirstInstall := (Dir = '') or (not FileExists(AddBackslash(Dir) + 'server.js'));
+    StatsInitChecked := True;
+  end;
+  Result := StatsFirstInstall;
+end;
+
 procedure InitializeWizard();
 begin
-  StatsFirstInstall := not FileExists(ExpandConstant('{app}\server.js'));
-  if not StatsFirstInstall then Exit;
-
+  // 隐私授权页总是创建；“是否首次安装”在 ShouldSkipPage 里判定（覆盖升级会跳过本页）
   StatsPage := CreateCustomPage(wpSelectTasks, '隐私授权',
     '是否允许匿名上报部署统计（仅首次安装 / 升级后各一次，不含任何业务数据；可随时在系统设置中关闭）');
   StatsCheck := TNewCheckBox.Create(StatsPage);
@@ -305,7 +321,10 @@ end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := (StatsPage <> nil) and (PageID = StatsPage.ID) and (not StatsFirstInstall);
+  Result := False;
+  // 只在本页的判定里才调用 THMStatsFirstInstall（此时向导已显示，WizardDirValue 可用）
+  if (StatsPage <> nil) and (PageID = StatsPage.ID) then
+    Result := not THMStatsFirstInstall;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

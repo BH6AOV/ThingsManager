@@ -22,7 +22,7 @@ VER="$(thm_version)"
 case "$ARCH" in
     amd64) RUNTIME_ARCH="x86_64";  CPU="AMD64" ;;
     arm64) RUNTIME_ARCH="aarch64"; CPU="ARM64" ;;
-    x86|i386|i686) thm_fail "不支持 32 位 x86：Node.js 官方自 v16 起不再提供 32 位二进制（社区构建最高只到 v21.7.3），而本程序依赖 Node ≥ 22.13 的 node:sqlite。可选架构：amd64 / arm64" ;;
+    x86|i386|i686) thm_fail "不支持 32 位 x86：Node.js 官方自 v16 起不再提供 32 位二进制（社区构建最高只到 v21.7.3），而本程序依赖 Node ≥ 26.15.1 的 node:sqlite。可选架构：amd64 / arm64" ;;
     *) thm_fail "架构只支持 amd64 / arm64（收到：$ARCH）" ;;
 esac
 

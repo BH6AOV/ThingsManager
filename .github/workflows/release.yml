@@ -1,6 +1,6 @@
 name: Release
 
-# 发版流程：把版本号改好（package.json / .node-version / 变更日志）→ 提交 → 打 v* 标签并推送
+# 发版流程：把版本号改好（package.json / 变更日志 / RELEASE-NOTE.md；内嵌 Node 版本见 .node-version）→ 提交 → 打 v* 标签并推送
 #   git tag v0.10.3 && git push origin main --tags
 # 本工作流会自动：校验版本一致性 → 构建各平台产物 → 生成校验清单 → 创建/更新 GitHub Release
 # 也支持手动触发（Actions → Release → Run workflow），可选 dry_run 只构建不发版。
@@ -102,6 +102,13 @@ jobs:
           case '${{ matrix.pkg }}' in appimage) ext=AppImage ;; *) ext='${{ matrix.pkg }}' ;; esac
           f="dist/ThingsManager_${ver}_linux_${cpu}.${ext}"
           if [ ! -f "$f" ]; then echo '::error::缺少产物 '"$f"; ls -lh dist || true; exit 1; fi
+          # deb 用 dpkg-deb 实际解析一遍：dpkg 不支持 PAX 扩展头、且子项父目录必须先出现，
+          # 这两类 tar 问题只靠文件名检查拦不住（曾在真机上踩过）
+          if [ '${{ matrix.pkg }}' = 'deb' ] && command -v dpkg-deb >/dev/null 2>&1; then
+            dpkg-deb --info "$f" >/dev/null
+            dpkg-deb --contents "$f" >/dev/null
+            echo "dpkg-deb 解析通过：$f"
+          fi
           echo "产物就绪：$f（$(du -h "$f" | cut -f1)）"
       - uses: actions/upload-artifact@v4
         with:

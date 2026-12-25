@@ -34,3 +34,7 @@ postrm      text eol=lf
 *.webp      binary
 *.xlsx      binary
 *.db        binary
+
+*.ttf       binary
+*.otf       binary
+*.ttc       binary

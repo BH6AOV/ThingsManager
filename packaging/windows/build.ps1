@@ -70,13 +70,13 @@ if (-not $Version) {
 }
 if (-not $Version) { Fail '无法确定版本号（package.json 里没有 version）' }
 if ($Arch -eq 'x86') {
-    Fail '不支持 32 位 x86：Node.js 官方自 v16 起不再提供 32 位 Windows 二进制，而本程序依赖 Node ≥ 22.13 的 node:sqlite。可选架构：x64 / arm64'
+    Fail '不支持 32 位 x86：Node.js 官方自 v16 起不再提供 32 位 Windows 二进制，而本程序依赖 Node ≥ 26.15.1 的 node:sqlite。可选架构：x64 / arm64'
 }
 
 $CpuPlatform = if ($Arch -eq 'arm64') { 'ARM64' } else { 'AMD64' }
 $OutBase = 'ThingsManager_' + $Version + '_windows_' + $CpuPlatform
 $OutSetup = Join-Path $OutDir ($OutBase + '.exe')
-$NodeVer = '24.20.0'
+$NodeVer = '26.15.1'
 $verFile = Join-Path $Root '.node-version'
 if (Test-Path $verFile) { $v = (Get-Content $verFile -Raw).Trim(); if ($v) { $NodeVer = $v } }
 
@@ -274,10 +274,14 @@ LICENSE / NOTICE 见 app 文件夹；本项目代码采用 AGPL-3.0-or-later。
 "@
     [IO.File]::WriteAllText((Join-Path $PRoot '使用说明.txt'), $readme, (New-Object Text.UTF8Encoding($true)))
 
-    if (Test-Path $OutZip) { Remove-Item $OutZip -Force }
     
-    & tar -a -c -f $OutZip -C $PWork 'ThingsManager'
-    if ($LASTEXITCODE -ne 0) { Fail ('便携版 zip 打包失败（exit=' + $LASTEXITCODE + '）') }
+    if (Test-Path $OutZip) { Remove-Item $OutZip -Force }
+    try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory($PRoot, $OutZip, [IO.Compression.CompressionLevel]::Optimal, $true)
+    } catch {
+        Fail ('便携版 zip 打包失败：' + $_.Exception.Message)
+    }
     Remove-Item $PWork -Recurse -Force
     if (-not (Test-Path $OutZip)) { Fail ('便携版 zip 未生成：' + $OutZip) }
     Ok ('便携版就绪：{0} （{1:N2} MB）' -f (Split-Path -Leaf $OutZip), ((Get-Item $OutZip).Length / 1MB))

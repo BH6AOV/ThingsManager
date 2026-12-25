@@ -87,7 +87,7 @@ thm_build_payload() {
     local arch="$1" dst="$2"
     case "$arch" in
         amd64|arm64) ;;
-        x86|i386|i686|386|ia32) thm_fail "不支持 32 位 x86：Node.js 官方自 v16 起不再提供 32 位二进制（社区构建的 linux-x86 最高只到 v21.7.3），而本程序依赖 Node ≥ 22.13 的 node:sqlite。可选架构：amd64 / arm64" ;;
+        x86|i386|i686|386|ia32) thm_fail "不支持 32 位 x86：Node.js 官方自 v16 起不再提供 32 位二进制（社区构建的 linux-x86 最高只到 v21.7.3），而本程序依赖 Node ≥ 26.15.1 的 node:sqlite。可选架构：amd64 / arm64" ;;
         *) thm_fail "架构只支持 amd64 / arm64（收到：$arch）" ;;
     esac
     [ -f "$THM_ROOT/package.json" ] || thm_fail "未找到 $THM_ROOT/package.json（请在仓库根执行打包脚本）"
