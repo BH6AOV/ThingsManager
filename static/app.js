@@ -4099,7 +4099,7 @@ const ABOUT_CFG = {
     started: '2026-09',
     
     tokensEstimate: '1,181,464,440 tokens',
-    milestone: 'V0.0.0 → V0.13.0',
+    milestone: 'V0.0.0 → V0.13.1',
   },
 };
 
@@ -5290,10 +5290,17 @@ function desktopBody(body) {
 
 function webhookBody(hostEl) {
   if (!hostEl) return;
-  const DEF = { enable: false, url: '', secret: '', secret_set: false, keyword: '', msgtype: 'markdown', at_all: false, at_mobiles: '' };
+  const DEF = { enable: false, url: '', secret: '', secret_set: false, keyword: '', msgtype: 'markdown', at_all: false, at_mobiles: '', events: null, event_list: null };
   const cfg = Object.assign({}, DEF);
-  const TR = { test: '手动测试', schedule: '定时', boot: '启动补发', due: '档位', manual: '手动', resend: '手工补发' };
-  const ST = { sent: ['green', '推送成功'], ok: ['green', '推送成功'], success: ['green', '推送成功'], empty: ['blue', '已检查·无内容'], failed: ['red', '推送失败'], fail: ['red', '推送失败'], error: ['red', '推送失败'] };
+  const TR = { test: '手动测试', schedule: '定时', boot: '启动补发', due: '档位', manual: '手动', resend: '手工补发',
+    doc_in: '入库单创建', doc_out: '出库单创建', doc_count: '盘库单', doc_revoked: '单据撤回',
+    flow_pending: '待确认流转', flow_done: '流转确认入账', flow_declined: '流转被拒绝', loan_out: '借用开立', loan_return: '借用归还' };
+  const ST = { sent: ['green', '推送成功'], ok: ['green', '推送成功'], success: ['green', '推送成功'], empty: ['blue', '已检查·无内容'],
+    queued: ['blue', '已入队'], retry: ['orange', '重试中'],
+    failed: ['red', '推送失败'], fail: ['red', '推送失败'], error: ['red', '推送失败'] };
+  
+  const EV_FALLBACK = [['doc_in', '入库单创建'], ['doc_out', '出库单创建'], ['doc_count', '盘库单'], ['doc_revoked', '单据撤回'],
+    ['flow_pending', '待确认流转'], ['flow_done', '流转确认入账'], ['flow_declined', '流转被拒绝'], ['loan_out', '借用开立'], ['loan_return', '借用归还']];
   
   let atMobilesIsArray = false;
   const paintLogs = async () => {
@@ -5315,11 +5322,15 @@ function webhookBody(hostEl) {
   const chk = id => { const el = $('#' + id, hostEl); return !!(el && el.checked); };
   const save = async () => {
     const mobiles = val('wh-at-mobiles').trim();
+    
+    const events = Array.from(hostEl.querySelectorAll('#wh-events input[type="checkbox"]'))
+      .filter(el => el.checked).map(el => String(el.id || '').replace(/^wh-ev-/, '')).filter(Boolean);
     try {
       await safeRun(() => api('/api/notify/webhook', { method: 'POST', body: JSON.stringify({
         enable: chk('wh-enable'), url: val('wh-url').trim(), secret: val('wh-secret'), keyword: val('wh-keyword').trim(),
         msgtype: val('wh-msgtype') === 'text' ? 'text' : 'markdown', at_all: chk('wh-at-all'),
         at_mobiles: atMobilesIsArray ? mobiles.split(/[,，、;\s]+/).map(x => x.trim()).filter(Boolean) : mobiles,
+        events,
       }) }));
       toast('Webhook 配置已保存');
       paintLogs();
@@ -5340,6 +5351,12 @@ function webhookBody(hostEl) {
     cfg.at_all = !!v.at_all;
     atMobilesIsArray = Array.isArray(v.at_mobiles);
     cfg.at_mobiles = atMobilesIsArray ? v.at_mobiles.join(',') : String(v.at_mobiles == null ? '' : v.at_mobiles);
+    
+    const evList = (Array.isArray(v.event_list) && v.event_list.length)
+      ? v.event_list.map(e => ({ key: String((e && e.key) || ''), label: String((e && e.label) || (e && e.key) || '') })).filter(e => e.key)
+      : EV_FALLBACK.map(([key, label]) => ({ key, label }));
+    const evSel = Array.isArray(v.events) ? v.events.map(String) : evList.map(e => e.key);
+    cfg.events = evSel;
     hostEl.innerHTML = `<div class="card"><div class="card-body" style="max-width:860px">
       <h4 style="margin:0 0 6px">Webhook 通知机器人</h4>
       <div class="hint" style="margin-bottom:12px">支持钉钉群<b>自定义机器人</b>：临期提醒 / 到期档位提醒等通知可直接推送到群聊，无需配置 SMTP。与下方邮件通知互不影响，可同时启用。</div>
@@ -5360,6 +5377,12 @@ function webhookBody(hostEl) {
         <button class="btn" id="wh-test">发送测试消息</button>
       </div>
       ${cfg.secret_set && !cfg.secret ? '<div class="hint" style="margin-top:8px">已保存过加签密钥（此处以掩码显示），不修改可原样保存。</div>' : ''}
+      <div style="border-top:1px dashed #dfe5ec;margin:14px 0 10px"></div>
+      <h4 style="margin:0 0 4px">业务事件通知</h4>
+      <div class="hint" style="margin-bottom:8px">勾选后，下列业务动作发生时系统会自动向群里推送一条<b>脱敏摘要</b>（只含事件名、单号、行数/数量、往来单位、经办人、对方仓库等；不含 SN 列表、物资明细行、手机号、身份证号，备注最多 20 字）。都不勾选 = 业务事件不推送；定时提醒与测试消息不受这个列表影响。</div>
+      <div class="row-flex" id="wh-events" style="gap:6px;flex-wrap:wrap">
+        ${evList.map(e => `<label class="check"><input type="checkbox" id="wh-ev-${esc(e.key)}" ${evSel.includes(e.key) ? 'checked' : ''}> ${esc(e.label)}</label>`).join('')}
+      </div>
       <div id="wh-logbox"></div>
     </div></div>`;
     $('#wh-save', hostEl).onclick = save;
@@ -7232,6 +7255,17 @@ function globalSearchInit() {
 
 
 const CHANGELOG = [
+  {
+    ver: '0.13.1', title: '钉钉 Webhook 新增业务事件提醒、事件开关、摘要脱敏、失败重试队列', date: '2026-12-29',
+    items: [
+      '钉钉群机器人 Webhook 通知新增<b>业务事件提醒</b>：<b>入库单 / 出库单 / 盘库单</b>、<b>单据撕回</b>、<b>陷库流转</b>（待确认 / 确认入账 / 被拒）、<b>借用开立 / 归还</b> 共 <b>9 类</b>业务事件发生时自动推送。',
+      'Webhook 设置新增<b>「业务事件」开关</b>，可逐个勾选要推送的事件；都不勾选 = 业务事件不推送，定时提醒与测试消息不受影响。',
+      '推送摘要<b>脱敏</b>：<b>手机号 / 身份证号 / 长数字</b>自动打码，不发送 SN 列表、物资明细行等敏感信息（备注最多 20 字）。',
+      '推送失败进入<b>重试队列</b>（退避 1 / 2 / 4 / 8 分钟，5 次后放弃），推送记录里标明<b>已入队 / 重试中 / 成功 / 失败</b>。',
+      '事件通知<b>异步入队发送</b>，不阻塞本地业务操作。',
+      '补齐旁路事件：<b>坏件送修</b>、<b>流转同意撕回</b>、<b>借用删除撕单</b>。',
+    ],
+  },
   {
     ver: '0.13.0', title: '通知设置三卡片（模板 / Webhook / 邮件）、钉钉群机器人 Webhook 通知、盘库与出入库「分配单号」列', date: '2026-12-26',
     items: [

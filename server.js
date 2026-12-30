@@ -24,7 +24,7 @@ const { spawnSync, spawn } = require('child_process');
 
 
 
-const APP_VERSION = '0.13.0';
+const APP_VERSION = '0.13.1';
 
 const ROOT = __dirname;
 
@@ -552,6 +552,19 @@ CREATE TABLE IF NOT EXISTS webhook_logs(
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_logs_day ON webhook_logs(day);
+CREATE TABLE IF NOT EXISTS webhook_queue(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event TEXT NOT NULL,
+  title TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  plain TEXT,
+  tries INTEGER NOT NULL DEFAULT 0,
+  next_at INTEGER NOT NULL,          -- 下次可尝试的时间（epoch ms）
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | dead
+  last_err TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_queue_due ON webhook_queue(status, next_at);
 CREATE TABLE IF NOT EXISTS due_reminders(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,
@@ -1287,7 +1300,19 @@ function parseLines(lines, docType, stock, printMode) {
   return results;
 }
 
-function createDoc(body) { return tx(() => createDocCore(body)); }
+function createDoc(body) {
+  const d = tx(() => createDocCore(body));
+  
+  try {
+    const t = String((d && d.type) || (body && body.type) || '');
+    const agg = (d && d.id) ? (sget('SELECT COUNT(*) AS c, COALESCE(SUM(ABS(qty)),0) AS q FROM document_lines WHERE doc_id=?', d.id) || {}) : {};
+    notifyWebhookEvent(t === 'in' ? 'doc_in' : t === 'out' ? 'doc_out' : 'doc_count', {
+      type: t, docNo: d && d.doc_no, lines: Number(agg.c) || 0, qty: Number(agg.q) || 0,
+      party: d && d.party, operator: d && d.operator, at: d && d.created_at, note: d && d.remark,
+    });
+  } catch {}
+  return d;
+}
 function createDocCore(body) {
   const type = body.type;
   if (!DOC_META[type] || type === 'list') throw new Error('单据类型不正确');
@@ -1457,6 +1482,7 @@ function isPublicApi(url) {
   const p = String(url || '').split('?')[0]; 
   return p.startsWith('/api/auth/') || p === '/api/health' || p === '/api/meta'
     || p === '/api' || p === '/api/' 
+    || p.startsWith('/api/docs-site/') 
     || p.startsWith('/api/remote/') || p.startsWith('/api/brand/');
 }
 
@@ -2779,6 +2805,7 @@ app.post('/api/docs/:id/revoke', wrap((req, res) => {
     const names = links.map(f => (f.dir === 'send' ? '我发出的流转' : '我接收已确认的流转') + '（对方 ' + (f.peer_name || '—') + '，状态 ' + f.status + '）').join('、');
     throw new Error('该单已关联跨库流转（' + names + '），不能直接撤回。请到「跨库流转」处理：对方未确认可先撤销；对方已确认需请对方同意撤销后再撤回本单。');
   }
+  const revokeAgg = sget('SELECT COUNT(*) AS c, COALESCE(SUM(ABS(qty)),0) AS q FROM document_lines WHERE doc_id=?', id) || {};
   const removed = revokeLocalDoc(id);
   
   let rollback = { skus: 0, cats: 0, locs: 0, opening: false };
@@ -2786,6 +2813,13 @@ app.post('/api/docs/:id/revoke', wrap((req, res) => {
     rollback = openingImportRollback(id);
     rollback.opening = true;
   }
+  
+  try {
+    notifyWebhookEvent('doc_revoked', {
+      type: removed ? removed.type : doc.type, docNo: removed ? removed.doc_no : doc.doc_no, lines: revokeAgg.c, qty: revokeAgg.q,
+      party: doc.party, operator: doc.operator, byUser: (req.user && req.user.username) || '', at: doc.created_at, note: '单据已撤回并回退库存',
+    });
+  } catch {}
   ok(res, { ok: true, doc_no: removed ? removed.doc_no : doc.doc_no, type: removed ? removed.type : doc.type, rollback });
 }));
 app.post('/api/export/preview-table', asy(async (req, res) => {
@@ -4583,6 +4617,15 @@ app.post('/api/remote/flow/submit', wrap((req, res) => {
   if (!pl || !DOC_META[pl.type] || pl.type === 'count') throw new Error('流转载荷不合法');
   db.prepare('INSERT INTO flows(dir,doc_type,src_key,peer_id,peer_name,peer_base,doc_no,payload,status,note,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
     .run('recv', pl.type, key, 0, String(b.peer_name || '对端仓库').trim(), String(b.peer_base || '').trim(), String(pl.doc_no || '').trim(), JSON.stringify(pl), 'pending', '待我人工确认', now(), now());
+  
+  try {
+    const fl = Array.isArray(pl.lines) ? pl.lines : [];
+    notifyWebhookEvent('flow_pending', {
+      type: pl.type, docNo: pl.doc_no, lines: fl.length,
+      qty: fl.reduce((a, l) => a + (Number(l && l.qty) || (l && Array.isArray(l.sns) ? l.sns.length : 0)), 0),
+      party: pl.party, operator: pl.operator, peerName: String(b.peer_name || '对端仓库').trim(), note: '收到对方流转单据，待人工确认',
+    });
+  } catch {}
   ok(res, { dup: false, status: 'pending', dir: 'recv' });
 }));
 app.post('/api/remote/flow/cancel', wrap((req, res) => { 
@@ -4708,6 +4751,15 @@ app.post('/api/flows/confirm', asy(async (req, res) => {
   touchFlow(f.id);
   let syncNote = '';
   try { await ackSource(f, 'confirmed', doc.doc_no, '已确认入账'); } catch (e) { syncNote = e.message; }
+  
+  try {
+    const agg = doc && doc.id ? (sget('SELECT COUNT(*) AS c, COALESCE(SUM(ABS(qty)),0) AS q FROM document_lines WHERE doc_id=?', doc.id) || {}) : {};
+    notifyWebhookEvent('flow_done', {
+      type: localType, docNo: doc ? doc.doc_no : f.doc_no, lines: Number(agg.c) || 0, qty: Number(agg.q) || 0,
+      party: pl.party, operator: (doc && doc.operator) || pl.operator, peerName: f.peer_name || '',
+      byUser: (req.user && req.user.username) || '', at: doc ? doc.created_at : '', note: '流转单据已确认入账',
+    });
+  } catch {}
   ok(res, { flow: flowById(f.id), doc, note: syncNote || null });
 }));
 
@@ -4717,6 +4769,15 @@ app.post('/api/flows/decline', asy(async (req, res) => {
   db.prepare("UPDATE flows SET status='declined', note='已拒绝' WHERE id=?").run(f.id); touchFlow(f.id);
   let syncNote = '';
   try { await ackSource(f, 'declined', '', '已拒绝'); } catch (e) { syncNote = e.message; }
+  
+  try {
+    let dpl = {}; try { dpl = JSON.parse(f.payload || '{}') || {}; } catch {}
+    notifyWebhookEvent('flow_declined', {
+      type: f.doc_type, docNo: f.doc_no || dpl.doc_no || '', lines: Array.isArray(dpl.lines) ? dpl.lines.length : 0,
+      party: dpl.party, operator: dpl.operator, peerName: f.peer_name || '',
+      byUser: (req.user && req.user.username) || '', note: '该流转单已被拒绝，未入账',
+    });
+  } catch {}
   ok(res, { flow: flowById(f.id), note: syncNote || null });
 }));
 
@@ -4724,10 +4785,21 @@ app.post('/api/flows/retract-agree', asy(async (req, res) => {
   if (!needAdmin(req, res)) return;
   const f = flowById(Number((req.body || {}).id)); if (!f || f.dir !== 'recv' || f.status !== 'retract_requested') throw new Error('流转记录不存在或无需处理');
   let d = null;
+  const revokeAgg = f.doc_id ? (sget('SELECT COUNT(*) AS c, COALESCE(SUM(ABS(qty)),0) AS q FROM document_lines WHERE doc_id=?', f.doc_id) || {}) : {};
   if (f.doc_id) { d = revokeLocalDoc(f.doc_id); }
   db.prepare("UPDATE flows SET status='cancelled', note='已同意对方撤销并冲销本端入账' WHERE id=?").run(f.id); touchFlow(f.id);
   let syncNote = '';
   try { await ackSource(f, 'retract_agreed', '', '已同意撤销'); } catch (e) { syncNote = e.message; }
+  
+  if (d) {
+    try {
+      notifyWebhookEvent('doc_revoked', {
+        type: d.type || f.doc_type, docNo: d.doc_no || f.doc_no, lines: Number(revokeAgg.c) || 0, qty: Number(revokeAgg.q) || 0,
+        party: d.party, operator: d.operator, byUser: (req.user && req.user.username) || '', at: d.created_at,
+        note: '已同意对方撤销并冲销本端入账',
+      });
+    } catch {}
+  }
   ok(res, { flow: flowById(f.id), revoked_doc_no: d ? d.doc_no : null, note: syncNote || null });
 }));
 
@@ -5943,6 +6015,15 @@ app.post('/api/damages/:id/act', wrap((req, res) => {
     }, 'lend');
     db.prepare("UPDATE damaged_items SET status='repairing', out_doc_id=?, loan_id=?, operator=? WHERE id=?")
       .run(r.doc.id, r.loan_ids[0] || null, operator || d.operator, id);
+    
+    try {
+      const agg = sget('SELECT COUNT(*) AS c, COALESCE(SUM(ABS(qty)),0) AS q FROM document_lines WHERE doc_id=?', r.doc.id) || {};
+      notifyWebhookEvent('loan_out', {
+        type: r.doc_type, docNo: r.doc.doc_no, lines: Number(agg.c) || 0, qty: Number(agg.q) || 0,
+        party: r.doc.party || party, operator: r.doc.operator, byUser: (req.user && req.user.username) || '',
+        at: r.doc.created_at, note: '坏件送修（按借出办理）',
+      });
+    } catch {}
     return ok(res, { action, status: 'repairing', doc: r.doc, loan_id: r.loan_ids[0] || null, message: `送修已按借出办理：${r.doc.doc_no}（借用人 ${party}，可在「物资借用」页跟进）` });
   }
   if (action === 'fix') {
@@ -6348,7 +6429,19 @@ function createLoanRecord(b, kind) {
 }
 app.post('/api/loans/borrow', wrap((req, res) => {
   const b = req.body || {};
-  ok(res, createLoanRecord(b, b.kind === 'borrow' ? 'borrow' : 'lend'));
+  const lk = b.kind === 'borrow' ? 'borrow' : 'lend';
+  const lr = createLoanRecord(b, lk);
+  
+  try {
+    const ld = (lr && lr.doc) || {};
+    const agg = ld.id ? (sget('SELECT COUNT(*) AS c, COALESCE(SUM(ABS(qty)),0) AS q FROM document_lines WHERE doc_id=?', ld.id) || {}) : {};
+    notifyWebhookEvent('loan_out', {
+      type: lr && lr.doc_type, docNo: ld.doc_no, lines: Number(agg.c) || 0, qty: Number(agg.q) || 0,
+      party: ld.party || b.borrower, operator: ld.operator, byUser: (req.user && req.user.username) || '',
+      at: ld.created_at, note: lk === 'borrow' ? '借入开立（入库存）' : '借出开立（出库存）',
+    });
+  } catch {}
+  ok(res, lr);
 }));
 
 app.post('/api/loans/return', wrap((req, res) => {
@@ -6438,6 +6531,15 @@ app.post('/api/loans/return', wrap((req, res) => {
     }));
   }
   if (!docs.length) throw new Error('没有可办理的归还记录');
+  
+  try {
+    notifyWebhookEvent('loan_return', {
+      type: docs[0] && docs[0].type, docNo: docs[0] ? docs[0].doc_no : '', lines: rows.length,
+      qty: rows.reduce((a, r2) => a + (Number(r2.qty) || 0), 0), party: rows[0] ? rows[0].borrower : '',
+      operator, byUser: (req.user && req.user.username) || '', at: createdAt,
+      note: lendRows.length && borrowRows.length ? '借出/借入结清' : (lendRows.length ? '借出归还' : '借入归还'),
+    });
+  } catch {}
   ok(res, { docs, doc: docs[0], kinds: (lendRows.length ? ['lend'] : []).concat(borrowRows.length ? ['borrow'] : []) });
 }));
 
@@ -6470,7 +6572,20 @@ app.delete('/api/loans/:id', wrap((req, res) => {
     }
   }
   
-  if (revoke) { for (const did of docIds) { const d = revokeLocalDoc(did); if (d) revoked.push({ id: did, doc_no: d.doc_no, type: d.type }); } }
+  if (revoke) {
+    for (const did of docIds) {
+      const d = revokeLocalDoc(did);
+      if (!d) continue;
+      revoked.push({ id: did, doc_no: d.doc_no, type: d.type });
+      
+      try {
+        notifyWebhookEvent('doc_revoked', {
+          type: d.type, docNo: d.doc_no, party: d.party, operator: d.operator,
+          byUser: (req.user && req.user.username) || '', at: d.created_at, note: '借用记录删除时同步撤回单据',
+        });
+      } catch {}
+    }
+  }
   db.prepare('DELETE FROM loans WHERE id=?').run(id);
   logWrite('warn', (req.user && req.user.username) || '', 'loans', '删除借用记录',
     `#${id} ${c.kind === 'borrow' ? '借入' : '借出'} ${c.sku_code} ${c.name} ×${c.qty}（对方 ${c.borrower || '—'}）· 校验=${verified === 'password' ? '管理员密码' : '确认文字'}${revoke ? ' · 同时撤回单据 ' + (revoked.map(r => r.doc_no).join('、') || '无') : ' · 仅删台账'}`);
@@ -6966,6 +7081,45 @@ app.get('/api/mail/logs', wrap((req, res) => {
 
 
 
+
+const WEBHOOK_EVENTS = [
+  ['doc_in', '入库单创建'],
+  ['doc_out', '出库单创建'],
+  ['doc_count', '盘库单'],
+  ['doc_revoked', '单据撤回'],
+  ['flow_pending', '待确认流转'],
+  ['flow_done', '流转确认入账'],
+  ['flow_declined', '流转被拒绝'],
+  ['loan_out', '借用开立'],
+  ['loan_return', '借用归还'],
+];
+const WEBHOOK_EVENT_KEYS = WEBHOOK_EVENTS.map(x => x[0]);
+const WEBHOOK_EVENT_LABEL = Object.fromEntries(WEBHOOK_EVENTS);
+const WEBHOOK_EVENTS_ALL = WEBHOOK_EVENT_KEYS.join(',');   
+const WEBHOOK_EVENT_LIST = WEBHOOK_EVENTS.map(([key, label]) => ({ key, label }));
+
+function webhookEventsOf(raw) {
+  if (raw === undefined || raw === null) return WEBHOOK_EVENT_KEYS.slice();
+  const arr = Array.isArray(raw) ? raw : String(raw).split(/[\s,;，；、]+/);
+  const pick = new Set(arr.map(x => String(x == null ? '' : x).trim()).filter(Boolean));
+  return WEBHOOK_EVENT_KEYS.filter(k => pick.has(k));   
+}
+
+
+
+
+
+function maskSensitive(text) {
+  let s = String(text == null ? '' : text);
+  if (!s) return s;
+  
+  s = s.replace(/(?<![0-9Xx])(\d{3})\d{11}(\d{3}[0-9Xx])(?![0-9Xx])/g, '$1***$2');
+  
+  s = s.replace(/(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)/g, '$1****$2');
+  
+  s = s.replace(/(?<![0-9A-Za-z_\-:：+])(\d{2})\d{4,}(\d{2})(?![0-9A-Za-z_])/g, '$1***$2');
+  return s;
+}
 function webhookConf() {
   const g = k => { const v = getSetting(k, ''); return String(v == null ? '' : v).trim(); };
   return {
@@ -6976,6 +7130,7 @@ function webhookConf() {
     msgtype: g('notify_webhook_msgtype').toLowerCase() === 'text' ? 'text' : 'markdown',
     at_all: g('notify_webhook_at_all') === '1',
     at_mobiles: g('notify_webhook_at_mobiles'),
+    events: webhookEventsOf(getSetting('notify_webhook_events', WEBHOOK_EVENTS_ALL)),
   };
 }
 
@@ -6983,7 +7138,7 @@ const WEBHOOK_SECRET_MASK = MAIL_PASS_MASK;
 function webhookConfPublic() {
   const c = webhookConf();
   const has = !!c.secret;
-  return { enable: c.enable, url: c.url, secret: has ? WEBHOOK_SECRET_MASK : '', secret_set: has, keyword: c.keyword, msgtype: c.msgtype, at_all: c.at_all, at_mobiles: c.at_mobiles };
+  return { enable: c.enable, url: c.url, secret: has ? WEBHOOK_SECRET_MASK : '', secret_set: has, keyword: c.keyword, msgtype: c.msgtype, at_all: c.at_all, at_mobiles: c.at_mobiles, events: c.events, event_list: WEBHOOK_EVENT_LIST };
 }
 
 function webhookMobiles(s) { return [...new Set(String(s || '').split(/[\s,;，；、]+/).map(x => x.trim()).filter(Boolean))]; }
@@ -7011,13 +7166,16 @@ async function sendWebhookNow(title, mdText, plainText) {
   let text = String((type === 'text' ? (plainText != null ? plainText : mdText) : (mdText != null ? mdText : plainText)) || '');
   if (!text.trim()) text = rawTitle;
   
+  
+  text = maskSensitive(text);
+  let mdTitle = maskSensitive(rawTitle);
+  
   const atParts = [];
   for (const m of mobiles) if (!text.includes('@' + m)) atParts.push('@' + m);
   if (atAll && !text.includes('@所有人')) atParts.push('@所有人');
   if (atParts.length) text = text.replace(/\s+$/, '') + (type === 'markdown' ? '\n\n' : '\n') + atParts.join(' ');
   
   if (kw && !text.includes(kw)) text = (type === 'markdown' ? '**' + kw + '**\n' : '【' + kw + '】\n') + text;
-  let mdTitle = rawTitle;
   if (kw && !mdTitle.includes(kw)) mdTitle = '【' + kw + '】' + mdTitle;
   const body = type === 'text'
     ? { msgtype: 'text', text: { content: text } }
@@ -7159,6 +7317,121 @@ function webhookSampleBrief() {
   return { title: made.title, markdown: made.markdown, plain: mdToPlain(made.markdown), count: made.count };
 }
 
+
+
+function evField(v, max) { return String(v == null ? '' : v).trim().slice(0, max || 60); }
+function evNum(v) { const n = Number(v); return Number.isFinite(n) && n >= 0 ? Math.round(n) : null; }
+function buildEventBrief(eventKey, payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const label = WEBHOOK_EVENT_LABEL[String(eventKey || '')] || '';
+  if (!label) return null;
+  const inst = getSetting('instance_name', '') || '仓库管理';
+  const co = getSetting('company', '') || '';
+  const typeL = { in: '入库单', out: '出库单', count: '盘库单' }[String(p.type || '')] || '';
+  const docNo = evField(p.docNo, 40);
+  const party = evField(p.party, 40);
+  const operator = evField(p.operator, 40);
+  const byUser = evField(p.byUser, 40);
+  const peerName = evField(p.peerName, 40);
+  const lines = evNum(p.lines);
+  const qty = evNum(p.qty);
+  const when = evField(p.at, 30) || now();
+  const note = evField(p.note, 20);   
+  const rows = ['- **事件**：' + label];
+  if (typeL) rows.push('- **单据类型**：' + typeL);
+  if (docNo) rows.push('- **单号**：' + docNo);
+  if (lines !== null) rows.push('- **明细行数**：' + lines);
+  if (qty !== null) rows.push('- **总数量**：' + qty);
+  if (party) rows.push('- **往来单位**：' + party);
+  if (peerName) rows.push('- **对方仓库**：' + peerName);
+  if (operator) rows.push('- **经办人**：' + operator);
+  if (byUser) rows.push('- **操作人**：' + byUser);
+  rows.push('- **时间**：' + when);
+  if (note) rows.push('- **说明**：' + note);
+  const title = `【${inst}】${label}（${docNo || when.slice(0, 10)}）`;
+  const md = [
+    `### ${label} · ${inst}`,
+    `> 管理单位：${co || '—'}　｜　生成时间：${now()}${docNo ? '　｜　单号：' + docNo : ''}`,
+    '',
+    rows.join('\n'),
+    '',
+    '---',
+    `本消息由「${inst}」仓库管理系统（${String(EDITION.mail_footer || '轻量仓库管理 ThingsManager')} ${APP_VERSION}）于 ${now()} 自动生成。`,
+    `管理面板：${panelUrl()}`,
+  ].join('\n');
+  const masked = maskSensitive(md);   
+  return { title: maskSensitive(title), markdown: masked, plain: mdToPlain(masked), count: lines === null ? 1 : lines };
+}
+
+
+
+let wqFlushing = false;
+const WQ_BACKOFF_MIN = [1, 2, 4, 8];   
+const WQ_MAX_TRIES = 5;
+function nowShift(ms) {   
+  const d = new Date(Date.now() + ms + 8 * 3600 * 1000); const p = n => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+function enqueueWebhookEvent(event, brief) {
+  const r = db.prepare('INSERT INTO webhook_queue(event,title,markdown,plain,tries,next_at,status,created_at) VALUES(?,?,?,?,0,?,?,?)')
+    .run(String(event || '').slice(0, 40), String((brief && brief.title) || '').slice(0, 200), String((brief && brief.markdown) || ''),
+      brief && brief.plain != null ? String(brief.plain) : null, Date.now(), 'pending', now());
+  return Number(r.lastInsertRowid);
+}
+async function flushWebhookQueue() {
+  if (wqFlushing) return;   
+  wqFlushing = true;
+  try {
+    
+    const cfg = webhookConf();
+    if (!cfg.enable || !String(cfg.url || '').trim()) return;
+    
+    try { db.prepare("DELETE FROM webhook_queue WHERE status='dead' AND created_at < ?").run(nowShift(-7 * 86400000)); }
+    catch (e) { console.error('清理 webhook_queue 失败：', e.message); }
+    const due = sall("SELECT * FROM webhook_queue WHERE status='pending' AND next_at <= ? ORDER BY id ASC LIMIT 5", Date.now());
+    for (const row of due) {
+      try {
+        await sendWebhookNow(row.title, row.markdown, row.plain);
+        db.prepare('DELETE FROM webhook_queue WHERE id=?').run(row.id);
+        logWebhook(row.event, 'sent', '事件推送成功：' + row.title);
+      } catch (e) {
+        const tries = Number(row.tries || 0) + 1;
+        const err = String((e && e.message) || e || '未知错误').slice(0, 300);
+        if (tries >= WQ_MAX_TRIES) {
+          db.prepare("UPDATE webhook_queue SET tries=?, status='dead', last_err=? WHERE id=?").run(tries, err, row.id);
+          logWebhook(row.event, 'failed', '第 ' + tries + ' 次失败：' + err + `（已重试 ${WQ_MAX_TRIES} 次，放弃）`);
+        } else {
+          const wait = (WQ_BACKOFF_MIN[Math.min(WQ_BACKOFF_MIN.length - 1, tries - 1)] || 1) * 60000;
+          db.prepare('UPDATE webhook_queue SET tries=?, next_at=?, last_err=? WHERE id=?').run(tries, Date.now() + wait, err, row.id);
+          logWebhook(row.event, 'retry', '第 ' + tries + ' 次失败：' + err);
+        }
+      }
+    }
+  } catch (e) {
+    console.error('webhook 队列处理失败：', e.message);
+  } finally {
+    wqFlushing = false;
+  }
+}
+
+function notifyWebhookEvent(eventKey, payload) {
+  try {
+    const cfg = webhookConf();
+    if (!cfg.enable || !cfg.events.includes(eventKey)) return;
+    const brief = buildEventBrief(eventKey, payload);
+    if (!brief) return;
+    enqueueWebhookEvent(eventKey, brief);
+    logWebhook(eventKey, 'queued', '已加入发送队列：' + brief.title);
+    setImmediate(() => { flushWebhookQueue().catch(e => console.error('webhook 队列处理失败：', e.message)); });
+  } catch (e) { console.error('webhook 事件入队失败：', e.message); }
+}
+
+function scheduleWebhookQueue() {
+  const run = () => flushWebhookQueue().catch(e => console.error('webhook 队列处理失败：', e.message));
+  setTimeout(run, 8000);
+  setInterval(run, 30000);
+}
+
 app.get('/api/notify/webhook', wrap((req, res) => ok(res, webhookConfPublic())));
 app.post('/api/notify/webhook', wrap((req, res) => {
   if (!needAdmin(req, res)) return;
@@ -7180,6 +7453,10 @@ app.post('/api/notify/webhook', wrap((req, res) => {
   if (b.msgtype !== undefined && b.msgtype !== null) {
     const mt = String(b.msgtype).trim().toLowerCase();
     setSetting('notify_webhook_msgtype', mt === 'text' ? 'text' : 'markdown');   
+  }
+  
+  if (b.events !== undefined && b.events !== null) {
+    setSetting('notify_webhook_events', webhookEventsOf(b.events).join(','));
   }
   ok(res, {});
 }));
@@ -7261,13 +7538,15 @@ app.get('/api/docs-site/index', wrap((req, res) => {
     if (rest.length) groups.push({ title: groups.length ? '其它' : '使用手册', items: rest });
   }
   const dev = docsWalk(DOCS_DEV_DIR, '', []).map(rel => ({ path: '@dev/' + rel, title: docsTitleOf(path.join(DOCS_DEV_DIR, rel), rel) }));
-  if (dev.length) groups.push({ title: '开发 / 运维文档', items: dev, note: '来自源码目录 dictionary/，发布包里不含这些文件' });
+  
+  if (dev.length && sessionUser(req)) groups.push({ title: '开发 / 运维文档', items: dev, note: '来自源码目录 dictionary/，发布包里不含这些文件' });
   const flat = groups.flatMap(g => g.items.map(it => it.path));
   const home = flat.find(p => /^index\.md$/i.test(p)) || flat[0] || '';
   ok(res, { groups, total: flat.length, home, app_version: APP_VERSION });
 }));
 app.get('/api/docs-site/file', wrap((req, res) => {
   const { abs, rel, dev, key } = docsResolve(req.query.p);
+  if (dev && !sessionUser(req)) throw new Error('内部文档需登录后查看');
   if (!fs.existsSync(abs)) throw new Error('文档不存在：' + key);
   const md = fs.readFileSync(abs, 'utf8');
   ok(res, { path: key, title: docsTitleOf(abs, rel), md, dev });
@@ -7749,3 +8028,4 @@ scheduleAutoBackup();
 scheduleLogCleanup();
 scheduleUpdateCheck();
 scheduleStatsReport(STATS_BOOT_NEED_REPORT);
+scheduleWebhookQueue();
